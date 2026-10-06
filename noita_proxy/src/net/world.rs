@@ -462,10 +462,8 @@ impl WorldManager {
                 stop_sending,
             } => {
                 // A chunk with no changed pixels still goes through here, so that
-                // priority changes and a pending hand-over are noticed.
-                let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false) else {
-                    return Vec::new();
-                };
+                // priority changes and a pending hand-over are noticed. Building
+                // a delta walks the whole chunk, so only do it when it is used.
                 let priority_changed = *pri != priority;
                 if priority_changed {
                     *pri = priority;
@@ -495,11 +493,15 @@ impl WorldManager {
                         // calls reset_change_tracking() right after and those
                         // pixels would never be sent again.
                         if new_auth == Some(listener) {
+                            let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false)
+                            else {
+                                return Vec::new();
+                            };
                             new_auth_got = true;
                             emit_queue.push((
                                 Destination::Peer(listener),
                                 WorldNetMessage::ListenUpdate {
-                                    delta: delta.clone(),
+                                    delta,
                                     priority,
                                     take_auth: true,
                                 },
