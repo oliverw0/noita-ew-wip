@@ -399,6 +399,7 @@ impl WorldModel {
     pub(crate) fn forget_chunk(&mut self, chunk: ChunkCoord) {
         self.chunks.remove(&chunk);
         self.updated_chunks.remove(&chunk);
+        self.touched_chunks.remove(&chunk);
         self.full_write_chunks.remove(&chunk);
     }
 }

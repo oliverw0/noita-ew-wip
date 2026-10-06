@@ -352,3 +352,21 @@ fn sim_digging_traffic() {
         bytes / 100
     );
 }
+
+/// A chunk the proxy has just unloaded must not be pulled back in by an END
+/// packet that arrives after it: that would re-request authority for it.
+#[test]
+fn sim_forgotten_chunk_is_not_rerequested() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    let p = sim.peer(HOST);
+    p.game.set(c, 1, 1, 4);
+    let up = p.game.encode(c);
+    p.mgr.add_update(up);
+    p.mgr.outbound_model.forget_chunk(c);
+    p.mgr.add_end(0, &[0, 0, 0, 0, 0, 0]);
+    assert!(
+        p.mgr.chunk_state.get(&c).is_none(),
+        "forgotten chunk got a state entry again"
+    );
+}
