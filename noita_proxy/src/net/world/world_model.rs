@@ -26,6 +26,12 @@ pub(crate) struct WorldModel {
     /// Tracks chunks which we written to.
     /// This includes any write, not just those that actually changed at least one pixel.
     updated_chunks: FxHashSet<ChunkCoord>,
+    /// Chunks that `apply_noita_update` was handed data for, whether or not any
+    /// pixel in them actually changed. The authority bookkeeping (priority
+    /// changes, hand-overs) has to run for these too: on terrain that isn't
+    /// moving nothing ever lands in `updated_chunks`, so a player walking up to
+    /// a chunk another peer holds would never get to take it over.
+    touched_chunks: FxHashSet<ChunkCoord>,
     /// Chunks that were written by `apply_chunk_data`, i.e. a whole-chunk
     /// snapshot, and so must be handed to the game in full rather than as the
     /// pixels that changed. Only meaningful for the inbound model, which is the
@@ -173,6 +179,7 @@ impl WorldModel {
         let mut written: i64 = 0;
         let (mut chunk_coord, _) = Self::get_chunk_coords(header.x, header.y);
         let mut chunk = self.chunks.entry(chunk_coord).or_default();
+        self.touched_chunks.insert(chunk_coord);
         // Both sets below are keyed by chunk, so touching them per pixel was
         // 2-3 hash operations per changed pixel. Accumulate and flush on chunk
         // transition instead.
@@ -199,6 +206,7 @@ impl WorldModel {
                     }
                     chunk_coord = new_chunk_coord;
                     chunk = self.chunks.entry(chunk_coord).or_default();
+                    self.touched_chunks.insert(chunk_coord);
                 }
                 if set_pixel(
                     Pixel {
@@ -348,6 +356,10 @@ impl WorldModel {
         &self.updated_chunks
     }
 
+    pub fn touched_chunks(&self) -> &FxHashSet<ChunkCoord> {
+        &self.touched_chunks
+    }
+
     /// Safe to call right after `get_all_noita_updates()`: that returns updates
     /// already serialized to bytes, so dropping the change tracking afterwards
     /// cannot affect what the caller is about to send.
@@ -358,12 +370,14 @@ impl WorldModel {
             }
         }
         self.updated_chunks.clear();
+        self.touched_chunks.clear();
         self.full_write_chunks.clear();
     }
 
     pub fn reset(&mut self) {
         self.chunks.clear();
         self.updated_chunks.clear();
+        self.touched_chunks.clear();
         self.full_write_chunks.clear();
         info!("World model reset");
     }
