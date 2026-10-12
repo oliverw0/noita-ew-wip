@@ -14,6 +14,7 @@ pe = struct.unpack_from("<I", d, 0x3C)[0]
 nsec, = struct.unpack_from("<H", d, pe + 6)
 opt_size, = struct.unpack_from("<H", d, pe + 20)
 opt = pe + 24
+print(f"{path}: linker version {d[opt + 2]}.{d[opt + 3]}")  # GNU ld: 2.x, lld: 14.0
 secs = [struct.unpack_from("<8sIIII", d, opt + opt_size + i * 40) for i in range(nsec)]
 
 
