@@ -36,6 +36,52 @@ local KEY_WORLD_END = 1
 
 local CHUNK_SIZE = 128
 
+-- Chunk priority (lower wins) is `distance level * 4 + fps penalty`: distance
+-- still decides ownership, and between peers at the same distance the faster
+-- machine owns the chunk, so shared areas run at the faster game speed.
+-- The penalty comes from fps over a few seconds with a margin, because every
+-- change of it can move authority.
+local FPS_WINDOW_SECONDS = 3
+local FPS_MARGIN = 3
+local fps_penalty = 0
+local fps_window_frame, fps_window_time
+
+local function fps_bucket(fps)
+    if fps >= 50 then
+        return 0
+    elseif fps >= 40 then
+        return 1
+    elseif fps >= 30 then
+        return 2
+    end
+    return 3
+end
+
+function world_sync.next_fps_penalty(current, fps)
+    local slower, faster = fps_bucket(fps + FPS_MARGIN), fps_bucket(fps - FPS_MARGIN)
+    if slower > current then
+        return slower
+    elseif faster < current then
+        return faster
+    end
+    return current
+end
+
+local function update_fps_penalty()
+    local frame, now = GameGetFrameNum(), GameGetRealWorldTimeSinceStarted()
+    if fps_window_time == nil then
+        fps_window_frame, fps_window_time = frame, now
+    elseif now - fps_window_time >= FPS_WINDOW_SECONDS then
+        local fps = (frame - fps_window_frame) / (now - fps_window_time)
+        fps_penalty = world_sync.next_fps_penalty(fps_penalty, fps)
+        fps_window_frame, fps_window_time = frame, now
+    end
+end
+
+local function priority_byte(level)
+    return string.char(math.min(level, 16) * 4 + fps_penalty)
+end
+
 local iter_fast = 0
 
 local iter_slow = 0
@@ -122,7 +168,7 @@ local function get_all_chunks(ocx, ocy, pos_data, priority, give_0)
         if give_0 then
             pri = 0
         end
-        net.proxy_bin_send(KEY_WORLD_END, string.char(pri) .. pos_data)
+        net.proxy_bin_send(KEY_WORLD_END, priority_byte(pri) .. pos_data)
     elseif GameGetFrameNum() % int == 2 then
         if iter_fast == 0 then
             send_chunks(ocx + 1, ocy)
@@ -137,7 +183,7 @@ local function get_all_chunks(ocx, ocy, pos_data, priority, give_0)
             send_chunks(ocx, ocy - 1)
             send_chunks(ocx + 1, ocy - 1)
         end
-        net.proxy_bin_send(KEY_WORLD_END, string.char(math.min(priority + 1, 16)) .. pos_data)
+        net.proxy_bin_send(KEY_WORLD_END, priority_byte(priority + 1) .. pos_data)
         iter_fast = iter_fast + 1
         if iter_fast == 4 then
             iter_fast = 0
@@ -164,7 +210,7 @@ local function get_all_chunks(ocx, ocy, pos_data, priority, give_0)
             send_chunks(ocx + 1, ocy - 2)
             send_chunks(ocx + 2, ocy - 2)
         end
-        net.proxy_bin_send(KEY_WORLD_END, string.char(math.min(priority + 2, 16)) .. pos_data)
+        net.proxy_bin_send(KEY_WORLD_END, priority_byte(priority + 2) .. pos_data)
         iter_slow = iter_slow + 1
         if iter_slow == 4 then
             iter_slow = 0
@@ -201,7 +247,7 @@ local function get_all_chunks(ocx, ocy, pos_data, priority, give_0)
             send_chunks(ocx + 3, ocy - 2)
             send_chunks(ocx + 3, ocy - 1)
         end
-        net.proxy_bin_send(KEY_WORLD_END, string.char(math.min(priority + 2, 16)) .. pos_data)
+        net.proxy_bin_send(KEY_WORLD_END, priority_byte(priority + 2) .. pos_data)
         iter_slow_2 = iter_slow_2 + 1
         if iter_slow_2 == 6 then
             iter_slow_2 = 0
@@ -216,6 +262,7 @@ function world_sync.on_world_update()
         return
     end
     wait = nil
+    update_fps_penalty()
     int = math.floor(tonumber(ModSettingGet("quant.ew.world_sync") or 4) or 4 + 0.5)
     local cx, cy = GameGetCameraPos()
     cx, cy = math.floor(cx / CHUNK_SIZE), math.floor(cy / CHUNK_SIZE)
