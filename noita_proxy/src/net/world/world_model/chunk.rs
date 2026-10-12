@@ -4,7 +4,7 @@ use bitcode::{Decode, Encode};
 
 use super::{
     CHUNK_SIZE, ChunkData,
-    encoding::{PixelRunner, RawPixel},
+    encoding::{PixelRun, RawPixel},
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
@@ -61,7 +61,7 @@ impl Pixel {
         };
         CompactPixel(NonZeroU16::new(raw).unwrap())
     }
-    fn from_compact(compact: CompactPixel) -> Self {
+    pub(crate) fn from_compact(compact: CompactPixel) -> Self {
         let raw = u16::from(compact.0);
         // Must be checked before the arithmetic below: UNKNOWN_RAW is 4095, and
         // `(4095 >> 1) - 1` is fine, but raw values of 0 or 1 would underflow.
@@ -87,8 +87,8 @@ impl Pixel {
 pub struct CompactPixel(pub NonZeroU16);
 
 impl CompactPixel {
-    const UNKNOWN_RAW: u16 = 4095;
-    fn from_raw(val: u16) -> Self {
+    pub(crate) const UNKNOWN_RAW: u16 = 4095;
+    pub(crate) fn from_raw(val: u16) -> Self {
         CompactPixel(NonZeroU16::new(val).unwrap())
     }
     fn raw(self) -> u16 {
@@ -126,6 +126,7 @@ impl Changed<u128, CHUNK_SIZE> {
 const _: () = assert!(u128::BITS as usize == CHUNK_SIZE);
 const CHUNK_SQUARE: usize = CHUNK_SIZE * CHUNK_SIZE;
 impl Changed<bool, CHUNK_SQUARE> {
+    #[cfg(test)]
     fn get(&self, n: usize) -> bool {
         self.0[n]
     }
@@ -199,10 +200,6 @@ impl Chunk {
         Pixel::from_compact(CompactPixel::from_raw(self.pixels[offset]))
     }
 
-    pub fn compact_pixel(&self, offset: usize) -> CompactPixel {
-        CompactPixel::from_raw(self.pixels[offset])
-    }
-
     pub fn set_pixel(&mut self, offset: usize, pixel: Pixel) {
         let px = pixel.to_compact().raw();
         if self.pixels[offset] != px {
@@ -218,6 +215,7 @@ impl Chunk {
             self.mark_changed(offset);
         }
     }
+    #[cfg(test)]
     pub fn changed(&self, offset: usize) -> bool {
         self.changed.get(offset)
     }
@@ -234,12 +232,61 @@ impl Chunk {
         self.changed = Changed([false; CHUNK_SQUARE]);
     }
 
-    pub fn to_chunk_data(&self) -> ChunkData {
-        let mut runner = PixelRunner::new();
-        for i in 0..CHUNK_SQUARE {
-            runner.put_pixel(self.compact_pixel(i))
+    /// Writes `len` copies of `pixel` from `offset`, marking the ones that
+    /// differ as changed. Returns whether any did.
+    pub fn set_compact_run(&mut self, offset: usize, len: usize, pixel: CompactPixel) -> bool {
+        let px = pixel.raw();
+        let mut any = false;
+        for (p, c) in self.pixels[offset..offset + len]
+            .iter_mut()
+            .zip(&mut self.changed.0[offset..offset + len])
+        {
+            if *p != px {
+                *p = px;
+                *c = true;
+                any = true;
+            }
         }
-        let runs = runner.build();
+        any
+    }
+
+    /// Run-length encodes the chunk by `key(raw_pixel, changed)`. Comparing raw
+    /// keys and converting once per run is several times faster than pushing
+    /// converted pixels through a `PixelRunner` one at a time. `key` must be
+    /// injective over the outputs the caller maps it to, or runs that should
+    /// merge would stay split.
+    pub fn runs(&self, key: impl Fn(u16, bool) -> u16) -> Vec<PixelRun<u16>> {
+        let mut runs = Vec::new();
+        let mut cur = key(self.pixels[0], self.changed.0[0]);
+        let mut len = 0u32;
+        for (&p, &c) in self.pixels.iter().zip(&self.changed.0) {
+            let k = key(p, c);
+            if k != cur {
+                runs.push(PixelRun {
+                    length: len,
+                    data: cur,
+                });
+                cur = k;
+                len = 0;
+            }
+            len += 1;
+        }
+        runs.push(PixelRun {
+            length: len,
+            data: cur,
+        });
+        runs
+    }
+
+    pub fn to_chunk_data(&self) -> ChunkData {
+        let runs = self
+            .runs(|p, _| p)
+            .into_iter()
+            .map(|r| PixelRun {
+                length: r.length,
+                data: CompactPixel::from_raw(r.data),
+            })
+            .collect();
         ChunkData { runs }
     }
 }
