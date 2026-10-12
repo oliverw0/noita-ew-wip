@@ -88,6 +88,10 @@ struct SimPeer {
     /// Chunk the player stands in; priority 0 for it.
     pos: ChunkCoord,
     chunks_watched: Vec<(ChunkCoord, u8)>,
+    /// Upload one watched chunk per frame, in turn, instead of all of them -
+    /// what the Lua's ring rotation does to everything but the centre chunk.
+    round_robin: bool,
+    frame: usize,
 }
 
 #[derive(Default)]
@@ -99,6 +103,8 @@ struct Traffic {
 struct Sim {
     peers: Vec<SimPeer>,
     traffic: Traffic,
+    /// Message hops delivered per frame. None: the network settles every frame.
+    hops_per_frame: Option<usize>,
 }
 
 impl Sim {
@@ -114,11 +120,14 @@ impl Sim {
                 game: FakeGame::new(),
                 pos: ChunkCoord(0, 0),
                 chunks_watched: Vec::new(),
+                round_robin: false,
+                frame: 0,
             });
         }
         Sim {
             peers,
             traffic: Default::default(),
+            hops_per_frame: None,
         }
     }
     fn peer(&mut self, id: OmniPeerId) -> &mut SimPeer {
@@ -127,7 +136,8 @@ impl Sim {
 
     /// Deliver every emitted message until the network is quiet.
     fn pump(&mut self) {
-        for _ in 0..64 {
+        let rounds = self.hops_per_frame.unwrap_or(64);
+        for _ in 0..rounds {
             let mut outbox = Vec::new();
             for p in self.peers.iter_mut() {
                 for m in p.mgr.get_emitted_msgs() {
@@ -159,7 +169,9 @@ impl Sim {
                 }
             }
         }
-        panic!("network did not go quiet in 64 rounds: message storm");
+        if self.hops_per_frame.is_none() {
+            panic!("network did not go quiet in 64 rounds: message storm");
+        }
     }
 
     /// One game frame for every peer: upload watched chunks, tick, deliver,
@@ -167,8 +179,13 @@ impl Sim {
     fn frame(&mut self) {
         for i in 0..self.peers.len() {
             let (watched, pos) = {
-                let p = &self.peers[i];
-                (p.chunks_watched.clone(), p.pos)
+                let p = &mut self.peers[i];
+                p.frame += 1;
+                let mut w = p.chunks_watched.clone();
+                if p.round_robin && !w.is_empty() {
+                    w = vec![w[p.frame % w.len()]];
+                }
+                (w, p.pos)
             };
             for (c, pri) in watched {
                 let up = self.peers[i].game.encode(c);
@@ -366,7 +383,79 @@ fn sim_forgotten_chunk_is_not_rerequested() {
     p.mgr.outbound_model.forget_chunk(c);
     p.mgr.add_end(0, &[0, 0, 0, 0, 0, 0]);
     assert!(
-        p.mgr.chunk_state.get(&c).is_none(),
+        !p.mgr.chunk_state.contains_key(&c),
         "forgotten chunk got a state entry again"
     );
+}
+
+/// Three players, with one network hop per frame so hand-overs take several
+/// frames. The authority keeps digging while a second player walks in and takes
+/// the chunk over; the third player, only listening, must see every edit.
+#[test]
+fn sim_third_listener_sees_edits_during_handover() {
+    let c = ChunkCoord(0, 0);
+    // Shifts which frames the hand-over messages land on relative to the
+    // round-robin uploads.
+    for phase in 0..4 {
+        let mut sim = Sim::new(3);
+        let (a, l, m) = (HOST, CLIENT, OmniPeerId(3));
+        sim.peer(a).chunks_watched = vec![(c, 0)];
+        sim.peer(l).chunks_watched = vec![(c, 2)];
+        sim.peer(m).chunks_watched = vec![(c, 3)];
+        sim.hops_per_frame = Some(1);
+        sim.frames(20 + phase);
+        // A is now only nearby; L walks in. L's batches alternate between this
+        // chunk and a neighbour, so its change tracking is reset on frames
+        // where this chunk isn't uploaded.
+        sim.peer(a).chunks_watched = vec![(c, 1)];
+        sim.peer(l).chunks_watched = vec![(c, 0), (ChunkCoord(1, 0), 1)];
+        sim.peer(l).round_robin = true;
+        for i in 0..30usize {
+            sim.peer(a).game.set(c, i, 7, 5);
+            sim.frame();
+        }
+        sim.hops_per_frame = None;
+        sim.frames(10);
+        for i in 0..30usize {
+            assert_eq!(
+                sim.peer(m).game.get(c, i, 7),
+                sim.peer(l).game.get(c, i, 7),
+                "phase={phase} pixel {i}: new authority and listener disagree"
+            );
+        }
+    }
+}
+
+/// The old authority walks away while its chunk is being transferred. The
+/// remaining listener must not be left listening to a peer that no longer owns
+/// the chunk: the new authority's edits have to reach it.
+#[test]
+fn sim_authority_leaves_mid_transfer() {
+    let c = ChunkCoord(0, 0);
+    let far = ChunkCoord(50, 50);
+    for leave_at in 0..10 {
+        let mut sim = Sim::new(3);
+        let (a, l, m) = (HOST, CLIENT, OmniPeerId(3));
+        sim.peer(a).chunks_watched = vec![(c, 0)];
+        sim.peer(l).chunks_watched = vec![(c, 2)];
+        sim.peer(m).chunks_watched = vec![(c, 3)];
+        sim.hops_per_frame = Some(1);
+        sim.frames(20);
+        sim.peer(l).chunks_watched = vec![(c, 0)];
+        sim.peer(a).chunks_watched = vec![(c, 1)];
+        sim.frames(leave_at);
+        let pa = sim.peer(a);
+        pa.pos = far;
+        pa.chunks_watched = vec![(far, 0)];
+        sim.frames(30);
+        sim.hops_per_frame = None;
+        sim.frames(10);
+        sim.peer(l).game.set(c, 9, 9, 6);
+        sim.frames(10);
+        assert_eq!(
+            sim.peer(m).game.get(c, 9, 9),
+            6,
+            "leave_at={leave_at}: listener stopped receiving the new authority's edits"
+        );
+    }
 }

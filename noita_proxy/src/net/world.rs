@@ -339,6 +339,14 @@ impl WorldManager {
     }
 
     pub(crate) fn add_end(&mut self, priority: u8, pos: &[i32]) {
+        if let &[x, y, cx, cy, notplayer, world_num] = pos {
+            self.my_pos = (x, y);
+            self.cam_pos = (cx, cy);
+            self.is_notplayer = notplayer == 1;
+            self.set_world_num(world_num);
+        } else if let Some(&world_num) = pos.first() {
+            self.set_world_num(world_num);
+        }
         // Every chunk Noita sent us this frame goes through the authority
         // bookkeeping; only the ones whose pixels changed have anything to send.
         let touched_chunks = self
@@ -352,7 +360,7 @@ impl WorldManager {
             .iter()
             .map(|chunk| {
                 let dirty = self.outbound_model.updated_chunks().contains(chunk);
-                self.chunk_updated_locally(*chunk, priority, pos, dirty)
+                self.chunk_updated_locally(*chunk, priority, dirty)
             })
             .collect();
         let mut chunk_packet: HashMap<OmniPeerId, Vec<(ChunkDelta, u8)>> = HashMap::new();
@@ -383,25 +391,19 @@ impl WorldManager {
         self.outbound_model.reset_change_tracking();
     }
 
+    fn set_world_num(&mut self, world_num: i32) {
+        if self.world_num != world_num {
+            self.world_num = world_num;
+            self.reset();
+        }
+    }
+
     fn chunk_updated_locally(
         &mut self,
         chunk: ChunkCoord,
         priority: u8,
-        pos: &[i32],
         dirty: bool,
     ) -> Vec<(OmniPeerId, u8)> {
-        if pos.len() == 6 {
-            self.my_pos = (pos[0], pos[1]);
-            self.cam_pos = (pos[2], pos[3]);
-            self.is_notplayer = pos[4] == 1;
-            if self.world_num != pos[5] {
-                self.world_num = pos[5];
-                self.reset();
-            }
-        } else if self.world_num != pos[0] {
-            self.world_num = pos[0];
-            self.reset();
-        }
         let entry = self.chunk_state.entry(chunk).or_insert_with(|| {
             debug!("Created entry for {chunk:?}");
             ChunkState::RequestAuthority {
@@ -484,34 +486,35 @@ impl WorldManager {
                     *stop_sending = false
                 }
                 let mut new_auth_got = false;
-                if !*stop_sending {
-                    for &listener in listeners.iter() {
-                        // The listener taking authority gets the delta inline,
-                        // as a ListenUpdate. Everyone else gets a ChunkPacket
-                        // entry - this must not clear the entries collected for
-                        // listeners visited earlier in the set, since add_end()
-                        // calls reset_change_tracking() right after and those
-                        // pixels would never be sent again.
-                        if new_auth == Some(listener) {
-                            let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false)
-                            else {
-                                return Vec::new();
-                            };
-                            new_auth_got = true;
-                            emit_queue.push((
-                                Destination::Peer(listener),
-                                WorldNetMessage::ListenUpdate {
-                                    delta,
-                                    priority,
-                                    take_auth: true,
-                                },
-                            ));
-                        } else if dirty || priority_changed {
-                            // Listeners learn our priority from these; without
-                            // an (empty) update on a static chunk they would
-                            // keep comparing against a stale one forever.
-                            chunks_to_send.push((listener, priority));
-                        }
+                // `stop_sending` only stops re-offering the hand-over every frame.
+                // Everyone keeps getting deltas until the transfer lands: add_end
+                // resets change tracking right after, so anything skipped here
+                // would never reach the other listeners.
+                for &listener in listeners.iter() {
+                    // The listener taking authority gets the delta inline,
+                    // as a ListenUpdate. Everyone else gets a ChunkPacket
+                    // entry - this must not clear the entries collected for
+                    // listeners visited earlier in the set, since add_end()
+                    // calls reset_change_tracking() right after and those
+                    // pixels would never be sent again.
+                    if new_auth == Some(listener) && !*stop_sending {
+                        let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false) else {
+                            return Vec::new();
+                        };
+                        new_auth_got = true;
+                        emit_queue.push((
+                            Destination::Peer(listener),
+                            WorldNetMessage::ListenUpdate {
+                                delta,
+                                priority,
+                                take_auth: true,
+                            },
+                        ));
+                    } else if dirty || priority_changed {
+                        // Listeners learn our priority from these; without
+                        // an (empty) update on a static chunk they would
+                        // keep comparing against a stale one forever.
+                        chunks_to_send.push((listener, priority));
                     }
                 }
                 if new_auth_got && new_auth.is_some() {
@@ -627,7 +630,7 @@ impl WorldManager {
                         *state = ChunkState::UnloadPending;
                     }
                 }
-                ChunkState::WantToGetAuth { .. } => {
+                ChunkState::WantToGetAuth { authority, .. } => {
                     if should_kill(
                         self.my_pos,
                         self.cam_pos,
@@ -636,6 +639,10 @@ impl WorldManager {
                         self.is_notplayer,
                     ) {
                         debug!("Unloading [want to get auth] chunk {chunk:?}");
+                        emit_queue.push((
+                            Destination::Peer(*authority),
+                            WorldNetMessage::ListenStopRequest { chunk },
+                        ));
                         *state = ChunkState::UnloadPending;
                     }
                 }
@@ -800,6 +807,15 @@ impl WorldManager {
                 },
             ),
             WorldNetMessage::AskForAuthority { chunk, priority } => {
+                // Already on our way to (or holding) authority: a fresh request
+                // would clobber that state mid-transfer.
+                if matches!(
+                    self.chunk_state.get(&chunk),
+                    Some(ChunkState::Transfer | ChunkState::Authority { .. })
+                ) {
+                    return;
+                }
+                self.last_request_priority.insert(chunk, priority);
                 self.emit_msg(
                     Destination::Host,
                     WorldNetMessage::RequestAuthority {
@@ -918,6 +934,18 @@ impl WorldManager {
                     debug!(
                         "{source} sent RelinquishAuthority for {chunk:?}, but isn't currently an authority"
                     );
+                    // Only an Authority sends data here, so this is the real owner
+                    // unloading while the host already promised the chunk to a
+                    // transfer that will now fail. Keep its data, and make
+                    // listeners re-request instead of waiting on a peer that's gone.
+                    if let Some(chunk_data) = chunk_data {
+                        let _ = self.tx.send((chunk, chunk_data.clone()));
+                        self.chunk_storage.insert(chunk, chunk_data);
+                        self.emit_msg(
+                            Destination::Broadcast,
+                            WorldNetMessage::ListenAuthorityRelinquished { chunk },
+                        )
+                    }
                     return;
                 }
                 self.authority_map.remove(&chunk);
@@ -968,13 +996,20 @@ impl WorldManager {
                 );
             }
             WorldNetMessage::ListenStopRequest { chunk } => {
-                let Some(ChunkState::Authority { listeners, .. }) =
-                    self.chunk_state.get_mut(&chunk)
+                let Some(ChunkState::Authority {
+                    listeners,
+                    new_authority,
+                    ..
+                }) = self.chunk_state.get_mut(&chunk)
                 else {
                     //warn!("Can't stop listen for {chunk:?} - not an authority");
                     return;
                 };
                 listeners.remove(&source);
+                // Otherwise we'd later hand the chunk to a peer that dropped it.
+                if new_authority.is_some_and(|(p, _)| p == source) {
+                    *new_authority = None;
+                }
             }
             WorldNetMessage::ListenInitialResponse {
                 chunk,
@@ -1022,6 +1057,8 @@ impl WorldManager {
                     }) => {
                         if priority > *my_priority {
                             if take_auth {
+                                self.last_request_priority
+                                    .insert(delta.chunk_coord, *my_priority);
                                 let rq = WorldNetMessage::RequestAuthority {
                                     chunk: delta.chunk_coord,
                                     priority: *my_priority,
@@ -1138,9 +1175,11 @@ impl WorldManager {
             WorldNetMessage::TransferOk {
                 chunk,
                 chunk_data,
-                listeners,
+                mut listeners,
             } => {
                 debug!("Transfer ok");
+                // We were one of the old authority's listeners.
+                listeners.remove(&self.my_peer_id);
                 if let Some(chunk_data) = chunk_data {
                     self.inbound_model.apply_chunk_data(chunk, &chunk_data);
                     self.outbound_model.apply_chunk_data(chunk, &chunk_data);
@@ -1264,14 +1303,12 @@ impl WorldManager {
             flags: PixelFlags::Normal,
             material: 0,
         };
-        let chunk_storage: Vec<(ChunkCoord, ChunkData)> = self
-            .chunk_storage
-            .clone()
+        let chunk_storage: Vec<(ChunkCoord, ChunkData)> = (&self.chunk_storage)
             .into_par_iter()
             .filter(|(coord, _)| {
                 min_cx <= coord.0 && max_cx >= coord.0 && coord.1 <= max_cy && coord.1 >= min_cy
             })
-            .map(|(chunk_coord, chunk_encoded)| {
+            .map(|(&chunk_coord, chunk_encoded)| {
                 let chunk_start_x = chunk_coord.0 * CHUNK_SIZE as i32;
                 let chunk_end_x = chunk_start_x + CHUNK_SIZE as i32;
                 let chunk_start_y = chunk_coord.1 * CHUNK_SIZE as i32;
