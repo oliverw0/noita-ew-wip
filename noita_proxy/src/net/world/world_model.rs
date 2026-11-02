@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bitcode::{Decode, Encode};
 use chunk::{Chunk, CompactPixel, Pixel, PixelFlags};
-use encoding::{NoitaWorldUpdate, PixelRun, PixelRunner};
+use encoding::{Header, NoitaWorldUpdate, PixelRun, PixelRunner, RawPixel};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{info, warn};
 
@@ -133,6 +133,30 @@ impl ChunkData {
     }
 }
 
+/// Raw-keyed runs from `Chunk::runs` as the game's pixel format.
+fn raw_runs(runs: Vec<PixelRun<u16>>) -> Vec<PixelRun<RawPixel>> {
+    runs.into_iter()
+        .map(|r| PixelRun {
+            length: r.length,
+            data: Pixel::from_compact(CompactPixel::from_raw(r.data)).to_raw(),
+        })
+        .collect()
+}
+
+/// A whole-chunk update for the game.
+fn chunk_update(x: i32, y: i32, runs: Vec<PixelRun<RawPixel>>) -> NoitaWorldUpdate {
+    NoitaWorldUpdate {
+        header: Header {
+            x,
+            y,
+            w: (CHUNK_SIZE - 1) as u8,
+            h: (CHUNK_SIZE - 1) as u8,
+            run_count: runs.len() as u16,
+        },
+        runs,
+    }
+}
+
 impl WorldModel {
     fn get_chunk_coords(x: i32, y: i32) -> (ChunkCoord, usize) {
         let chunk_x = x.div_euclid(CHUNK_SIZE as i32);
@@ -169,6 +193,40 @@ impl WorldModel {
         }
         let header = &update.header;
         let runs = &update.runs;
+        // Everything the game sends is exactly one chunk-aligned chunk, so skip
+        // the per-pixel coordinate math and Pixel round-trips for that shape.
+        if usize::from(header.w) == CHUNK_SIZE - 1
+            && usize::from(header.h) == CHUNK_SIZE - 1
+            && header.x.rem_euclid(CHUNK_SIZE as i32) == 0
+            && header.y.rem_euclid(CHUNK_SIZE as i32) == 0
+        {
+            let (chunk_coord, _) = Self::get_chunk_coords(header.x, header.y);
+            let chunk = self.chunks.entry(chunk_coord).or_default();
+            self.touched_chunks.insert(chunk_coord);
+            let mut offset = 0;
+            let mut dirty = false;
+            for run in runs {
+                let len = (run.length as usize).min(CHUNK_AREA - offset);
+                let pixel = Pixel {
+                    material: run.data.material,
+                    flags: if run.data.flags > 0 {
+                        PixelFlags::Fluid
+                    } else {
+                        PixelFlags::Normal
+                    },
+                };
+                dirty |= chunk.set_compact_run(offset, len, pixel.to_compact());
+                offset += len;
+                if offset == CHUNK_AREA {
+                    break;
+                }
+            }
+            if dirty {
+                self.updated_chunks.insert(chunk_coord);
+                changed.remove(&chunk_coord);
+            }
+            return;
+        }
         let mut x = 0;
         let mut y = 0;
         // The declared rectangle bounds how many pixels this update may write.
@@ -237,23 +295,16 @@ impl WorldModel {
     fn get_chunk_noita_update(&self, chunk_coord: ChunkCoord) -> NoitaWorldUpdate {
         let x = chunk_coord.0 * (CHUNK_SIZE as i32);
         let y = chunk_coord.1 * (CHUNK_SIZE as i32);
-        let mut runner = PixelRunner::new();
-        match self.chunks.get(&chunk_coord) {
-            // Offsets are laid out as `x + y * CHUNK_SIZE`, so a linear walk
-            // visits pixels in the same order as the old row-major loop.
-            Some(chunk) => {
-                for offset in 0..(CHUNK_SIZE * CHUNK_SIZE) {
-                    runner.put_pixel(chunk.pixel(offset).to_raw())
-                }
-            }
-            None => {
-                let unknown = Pixel::default().to_raw();
-                for _ in 0..(CHUNK_SIZE * CHUNK_SIZE) {
-                    runner.put_pixel(unknown)
-                }
-            }
-        }
-        runner.into_noita_update(x, y, (CHUNK_SIZE - 1) as u8, (CHUNK_SIZE - 1) as u8)
+        // Offsets are laid out as `x + y * CHUNK_SIZE`, so a linear walk
+        // visits pixels in the same order as the old row-major loop.
+        let runs = match self.chunks.get(&chunk_coord) {
+            Some(chunk) => raw_runs(chunk.runs(|p, _| p)),
+            None => vec![PixelRun {
+                length: CHUNK_AREA as u32,
+                data: Pixel::default().to_raw(),
+            }],
+        };
+        chunk_update(x, y, runs)
     }
 
     /// Serialize only the pixels marked changed since the last emission, with
@@ -266,25 +317,18 @@ impl WorldModel {
     /// no-op costs the game nothing.
     fn get_changed_noita_update(&self, chunk_coord: ChunkCoord) -> Option<NoitaWorldUpdate> {
         let chunk = self.chunks.get(&chunk_coord)?;
-        let unknown = Pixel::default().to_raw();
-        let mut runner = PixelRunner::new();
-        let mut any_changed = false;
-        for offset in 0..CHUNK_AREA {
-            if chunk.changed(offset) {
-                any_changed = true;
-                runner.put_pixel(chunk.pixel(offset).to_raw())
-            } else {
-                runner.put_pixel(unknown)
-            }
+        // Unchanged pixels key as Unknown, which is also what an Unknown pixel
+        // converts to, so the two still merge into one run - and a chunk that is
+        // a single Unknown run would be skipped whole by the game anyway.
+        let runs = chunk.runs(|p, c| if c { p } else { CompactPixel::UNKNOWN_RAW });
+        if runs.len() == 1 && runs[0].data == CompactPixel::UNKNOWN_RAW {
+            return None;
         }
-        any_changed.then(|| {
-            runner.into_noita_update(
-                chunk_coord.0 * (CHUNK_SIZE as i32),
-                chunk_coord.1 * (CHUNK_SIZE as i32),
-                (CHUNK_SIZE - 1) as u8,
-                (CHUNK_SIZE - 1) as u8,
-            )
-        })
+        Some(chunk_update(
+            chunk_coord.0 * (CHUNK_SIZE as i32),
+            chunk_coord.1 * (CHUNK_SIZE as i32),
+            raw_runs(runs),
+        ))
     }
 
     /// Everything written since the last `reset_change_tracking()`, as updates
@@ -344,11 +388,16 @@ impl WorldModel {
         ignore_changed: bool,
     ) -> Option<ChunkDelta> {
         let chunk = self.chunks.get(&chunk_coord)?;
-        let mut runner = PixelRunner::new();
-        for i in 0..CHUNK_SIZE * CHUNK_SIZE {
-            runner.put_pixel((ignore_changed || chunk.changed(i)).then(|| chunk.compact_pixel(i)))
-        }
-        let runs = runner.build().into();
+        // Raw pixels are never 0 (CompactPixel is NonZero), so 0 stands for None.
+        let runs = chunk
+            .runs(|p, c| if ignore_changed || c { p } else { 0 })
+            .into_iter()
+            .map(|r| PixelRun {
+                length: r.length,
+                data: (r.data != 0).then(|| CompactPixel::from_raw(r.data)),
+            })
+            .collect::<Vec<_>>()
+            .into();
         Some(ChunkDelta { chunk_coord, runs })
     }
 
@@ -406,7 +455,6 @@ impl WorldModel {
 
 #[cfg(test)]
 mod tests {
-    use super::encoding::{Header, RawPixel};
     use super::*;
 
     fn px(v: u16) -> CompactPixel {
@@ -608,5 +656,182 @@ mod tests {
         model.forget_chunk(coord);
         assert!(model.get_all_noita_updates().is_empty());
         assert!(model.full_write_chunks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn terrain(seed: u32) -> NoitaWorldUpdate {
+        let mut r = PixelRunner::new();
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut left = 0;
+        let mut mat = 0;
+        for _ in 0..CHUNK_AREA {
+            if left == 0 {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                left = 3 + s % 40;
+                mat = (s >> 8) % 30;
+            }
+            left -= 1;
+            r.put_pixel(RawPixel {
+                material: mat as u16,
+                flags: 0,
+            });
+        }
+        r.into_noita_update(0, 0, 127, 127)
+    }
+
+    /// The run-based encoders must produce exactly what pushing every pixel
+    /// through a PixelRunner did, and the whole-chunk fast path must land the
+    /// same pixels and change bits as the general one.
+    #[test]
+    fn run_encoders_match_per_pixel() {
+        let c = ChunkCoord(0, 0);
+        for seed in 0..50 {
+            let mut fast = WorldModel::default();
+            let mut slow = WorldModel::default();
+            let mut set = FxHashSet::default();
+            fast.apply_noita_update(&terrain(seed), &mut set);
+            fast.reset_change_tracking();
+            fast.apply_noita_update(&terrain(seed + 1000), &mut set);
+            // 127x128 then 1x128 forces the general path for the same pixels.
+            let full = terrain(seed + 1000);
+            let mut px = Vec::new();
+            for r in &full.runs {
+                px.extend(std::iter::repeat_n(r.data, r.length as usize));
+            }
+            slow.apply_noita_update(&terrain(seed), &mut set);
+            slow.reset_change_tracking();
+            for (x0, w) in [(0usize, 127usize), (127, 1)] {
+                let mut r = PixelRunner::new();
+                for y in 0..CHUNK_SIZE {
+                    for x in x0..x0 + w {
+                        r.put_pixel(px[x + y * CHUNK_SIZE]);
+                    }
+                }
+                slow.apply_noita_update(
+                    &r.into_noita_update(x0 as i32, 0, (w - 1) as u8, 127),
+                    &mut set,
+                );
+            }
+            let (fc, sc) = (&fast.chunks[&c], &slow.chunks[&c]);
+            for i in 0..CHUNK_AREA {
+                assert_eq!(fc.pixel(i), sc.pixel(i));
+                assert_eq!(fc.changed(i), sc.changed(i));
+            }
+
+            let ch = &fast.chunks[&c];
+            let mut r = PixelRunner::new();
+            for i in 0..CHUNK_AREA {
+                r.put_pixel(ch.pixel(i).to_compact());
+            }
+            assert_eq!(ch.to_chunk_data().runs, r.build());
+            let mut r = PixelRunner::new();
+            for i in 0..CHUNK_AREA {
+                r.put_pixel(ch.changed(i).then(|| ch.pixel(i).to_compact()));
+            }
+            assert_eq!(*fast.get_chunk_delta(c, false).unwrap().runs, r.build());
+            let mut r = PixelRunner::new();
+            for i in 0..CHUNK_AREA {
+                let p = if ch.changed(i) {
+                    ch.pixel(i)
+                } else {
+                    Pixel::default()
+                };
+                r.put_pixel(p.to_raw());
+            }
+            assert_eq!(fast.get_changed_noita_update(c).unwrap().runs, r.build());
+            let mut r = PixelRunner::new();
+            for i in 0..CHUNK_AREA {
+                r.put_pixel(ch.pixel(i).to_raw());
+            }
+            assert_eq!(fast.get_chunk_noita_update(c).runs, r.build());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hot_paths() {
+        const N: u32 = 2000;
+        let ups: Vec<_> = (0..N).map(terrain).collect();
+        let mut m = WorldModel::default();
+        let mut set = FxHashSet::default();
+        let t = Instant::now();
+        for u in &ups {
+            m.apply_noita_update(u, &mut set);
+        }
+        println!(
+            "apply_noita_update (all px change): {:?}/chunk",
+            t.elapsed() / N
+        );
+        let t = Instant::now();
+        for u in &ups[..1] {
+            for _ in 0..N {
+                m.apply_noita_update(black_box(u), &mut set);
+            }
+        }
+        println!(
+            "apply_noita_update (no change):     {:?}/chunk",
+            t.elapsed() / N
+        );
+        let c = ChunkCoord(0, 0);
+        let t = Instant::now();
+        for _ in 0..N {
+            black_box(m.get_chunk_delta(c, false));
+        }
+        println!(
+            "get_chunk_delta:                    {:?}/chunk",
+            t.elapsed() / N
+        );
+        let t = Instant::now();
+        for _ in 0..N {
+            black_box(m.get_changed_noita_update(c));
+        }
+        println!(
+            "get_changed_noita_update:           {:?}/chunk",
+            t.elapsed() / N
+        );
+        let t = Instant::now();
+        for _ in 0..N {
+            black_box(m.get_chunk_data(c));
+        }
+        println!(
+            "get_chunk_data:                     {:?}/chunk",
+            t.elapsed() / N
+        );
+        let d = m.get_chunk_delta(c, true).unwrap();
+        let t = Instant::now();
+        for _ in 0..N {
+            m.apply_chunk_delta(black_box(&d));
+        }
+        println!(
+            "apply_chunk_delta (full):           {:?}/chunk",
+            t.elapsed() / N
+        );
+        let t = Instant::now();
+        for _ in 0..N {
+            m.reset_change_tracking();
+            m.updated_chunks.insert(c);
+        }
+        println!(
+            "reset_change_tracking:              {:?}/chunk",
+            t.elapsed() / N
+        );
+        let bytes = ups[0].save();
+        let t = Instant::now();
+        for _ in 0..N {
+            black_box(NoitaWorldUpdate::load(black_box(&bytes)));
+        }
+        println!(
+            "NoitaWorldUpdate::load:             {:?}/chunk ({} runs)",
+            t.elapsed() / N,
+            ups[0].runs.len()
+        );
     }
 }
