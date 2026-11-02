@@ -5,6 +5,7 @@ use image::DynamicImage::ImageRgba8;
 use image::{ImageBuffer, Rgba, RgbaImage};
 use messages::{MessageRequest, NetMsg};
 use omni::OmniPeerId;
+use peer_stats::{GameSpeedMeter, PeerHealth, PeerSetup, RankingLimits, SpeedTier, TierTracker};
 use proxy_opt::ProxyOpt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use shared::message_socket::MessageSocket;
@@ -45,6 +46,7 @@ use tracing::{error, info, warn};
 mod audio;
 mod des;
 pub mod messages;
+pub(crate) mod peer_stats;
 mod proxy_opt;
 pub mod steam_networking;
 pub mod world;
@@ -91,6 +93,9 @@ pub(crate) struct NetInnerState {
     explosion_data: Vec<ExplosionData>,
     had_a_disconnect: bool,
     flags: FxHashSet<String>,
+    speed_meter: GameSpeedMeter,
+    tier: TierTracker,
+    last_health_shared: Instant,
 }
 
 impl NetInnerState {
@@ -248,6 +253,21 @@ pub struct NetManager {
     pub players_sprite: Mutex<FxHashMap<OmniPeerId, (Option<WorldPos>, bool, bool, RgbaImage)>>,
     pub reset_map: AtomicBool,
     colors: Mutex<FxHashMap<u16, u32>>,
+    /// Latest health report from every peer, ourselves included, and when it arrived.
+    pub(crate) peer_health: Mutex<FxHashMap<OmniPeerId, (PeerHealth, Instant)>>,
+    /// Version, mods and material fingerprint of every other peer, as they sent them.
+    pub(crate) peer_setup: Mutex<FxHashMap<OmniPeerId, PeerSetup>>,
+    /// Our own enabled mods, read from mod_config.xml the first time they are needed.
+    my_mods: std::sync::OnceLock<Option<Vec<String>>>,
+    /// Hash of our game's material table, once the game has sent it.
+    pub(crate) my_material_fingerprint: Mutex<Option<u64>>,
+    /// The chunk our player stands in and who writes each chunk we have
+    /// loaded, refreshed once a second for the Session tab.
+    #[allow(clippy::type_complexity)]
+    pub(crate) chunk_writers: Mutex<(Option<ChunkCoord>, Vec<(ChunkCoord, OmniPeerId)>)>,
+    /// Log a line of game speed and chunk numbers every second, and have the
+    /// mod log its frame timings. Local, set from the Settings tab.
+    pub log_performance: AtomicBool,
 }
 
 impl NetManager {
@@ -290,6 +310,12 @@ impl NetManager {
             no_chunkmap_to_players: AtomicBool::new(true),
             no_chunkmap: AtomicBool::new(true),
             colors: Default::default(),
+            peer_health: Default::default(),
+            peer_setup: Default::default(),
+            my_mods: Default::default(),
+            my_material_fingerprint: Default::default(),
+            chunk_writers: Default::default(),
+            log_performance: AtomicBool::new(false),
         }
         .into()
     }
@@ -438,6 +464,9 @@ impl NetManager {
             had_a_disconnect: false,
             flags: self.init_settings.save_state.load().unwrap_or_default(),
             audio: audio_state,
+            speed_meter: Default::default(),
+            tier: Default::default(),
+            last_health_shared: Instant::now(),
         };
         let mut last_iter = Instant::now();
         let path = crate::player_path(self.init_settings.paths.noita_quantew_install.clone());
@@ -574,6 +603,10 @@ impl NetManager {
                         state.ms = None;
                     }
                 }
+            }
+            if state.last_health_shared.elapsed() >= Duration::from_secs(1) {
+                state.last_health_shared = Instant::now();
+                self.share_health(&mut state);
             }
             for msg in state.world.get_emitted_msgs() {
                 self.do_message_request(msg)
@@ -729,9 +762,18 @@ impl NetManager {
                         }
                     }
                 }
+                if id != self.peer.my_id() {
+                    self.send(
+                        id,
+                        &NetMsg::PeerSetup(self.my_setup()),
+                        Reliability::Reliable,
+                    );
+                }
                 state.try_ms_write(&ws_encode_proxy("join", id.as_hex()));
             }
             omni::OmniNetworkEvent::PeerDisconnected(id) => {
+                self.peer_health.lock().unwrap().remove(&id);
+                self.peer_setup.lock().unwrap().remove(&id);
                 state.try_ms_write(&ws_encode_proxy("leave", id.as_hex()));
                 state.world.handle_peer_left(id);
                 state.des.noita_disconnected(id);
@@ -824,6 +866,15 @@ impl NetManager {
                 }
             }
             NetMsg::Mods { mods } => *self.active_mods.lock().unwrap() = mods,
+            NetMsg::PeerHealth(health) => {
+                self.peer_health
+                    .lock()
+                    .unwrap()
+                    .insert(src, (health, Instant::now()));
+            }
+            NetMsg::PeerSetup(setup) => {
+                self.peer_setup.lock().unwrap().insert(src, setup);
+            }
             NetMsg::Welcome => {}
             NetMsg::PeerDisconnected { id } => {
                 info!("player kicked: {}", id);
@@ -1031,6 +1082,11 @@ impl NetManager {
             settings.home_on_players.unwrap_or(def.home_on_players),
         );
         state.try_ws_write_option("debug", settings.debug_mode.unwrap_or(def.debug_mode));
+        // The mod logs its per-frame timings to logger.txt when this is on.
+        state.try_ws_write_option(
+            "log_performance",
+            self.log_performance.load(Ordering::Relaxed),
+        );
         if self.is_host() {
             self.duplicate.store(
                 settings.duplicate.unwrap_or(def.duplicate),
@@ -1312,6 +1368,59 @@ impl NetManager {
         );
     }
 
+    /// Our enabled mods in load order, or None if mod_config.xml can't be read.
+    pub(crate) fn my_mods(&self) -> Option<Vec<String>> {
+        self.my_mods
+            .get_or_init(|| {
+                let save = self.init_settings.paths.noita_save.as_ref()?;
+                get_mods(save).ok()
+            })
+            .clone()
+    }
+
+    pub(crate) fn my_setup(&self) -> PeerSetup {
+        PeerSetup {
+            version: crate::releases::Version::current().to_string(),
+            mods: self.my_mods().unwrap_or_default(),
+            material_fingerprint: *self.my_material_fingerprint.lock().unwrap(),
+        }
+    }
+
+    /// Once a second: measure our game speed, apply the tier to authority if
+    /// the lobby ranks by speed, and tell everyone else how we are doing.
+    fn share_health(&self, state: &mut NetInnerState) {
+        let now = Instant::now();
+        let (ranking, limits) = {
+            let settings = self.settings.lock().unwrap();
+            (
+                settings.rank_by_game_speed.unwrap_or(false),
+                RankingLimits::from_settings(&settings),
+            )
+        };
+        let speed = state.speed_meter.speed(now);
+        let raw = SpeedTier::from_speed(speed, state.speed_meter.stalled(now), &limits);
+        let tier = state.tier.update(raw, now, limits.tier_hold);
+        state
+            .world
+            .set_speed_tier(ranking.then_some(tier), limits.handover_cooldown);
+        let health = PeerHealth::new(speed, tier, state.world.authority_chunk_count());
+        if self.log_performance.load(Ordering::Relaxed) {
+            info!(
+                "perf: game speed {}, tier {:?}, writing {} chunks, ranking {}",
+                speed.map_or("-".to_string(), |s| format!("{:.0}%", s * 100.0)),
+                tier,
+                health.chunks_written,
+                if ranking { "on" } else { "off" },
+            );
+        }
+        self.peer_health
+            .lock()
+            .unwrap()
+            .insert(self.peer.my_id(), (health, now));
+        *self.chunk_writers.lock().unwrap() = state.world.chunk_writers();
+        self.broadcast(&NetMsg::PeerHealth(health), Reliability::Unreliable);
+    }
+
     fn is_host(&self) -> bool {
         self.peer.is_host()
     }
@@ -1333,6 +1442,8 @@ impl NetManager {
                 }
             }
             Some("cam_pos") => {
+                // Sent every 4th game frame, which is what game speed is measured from.
+                state.speed_meter.tick(Instant::now());
                 let x: Option<i32> = msg.next().and_then(|s| s.parse().ok());
                 let y: Option<i32> = msg.next().and_then(|s| s.parse().ok());
                 if let (Some(x), Some(y)) = (x, y) {
@@ -1405,6 +1516,18 @@ impl NetManager {
                         ),
                     );
                     colors.insert(i, wang_color);
+                }
+                let fingerprint = material_fingerprint(&colors);
+                let changed = self
+                    .my_material_fingerprint
+                    .lock()
+                    .unwrap()
+                    .replace(fingerprint)
+                    != Some(fingerprint);
+                if changed {
+                    // Peers compare this against theirs: a different mod load
+                    // order shifts material ids and garbles terrain.
+                    self.broadcast(&NetMsg::PeerSetup(self.my_setup()), Reliability::Reliable);
                 }
                 if self.is_host() {
                     *self.colors.lock().unwrap() = colors.clone();
@@ -1563,6 +1686,20 @@ impl NetManager {
         }
         self.resend_game_settings();
     }
+}
+
+/// Stable hash of the material table, ids in order. Two games with the same
+/// mods in the same order get the same value.
+fn material_fingerprint(colors: &FxHashMap<u16, u32>) -> u64 {
+    use std::hash::Hasher;
+    let mut ids: Vec<_> = colors.iter().collect();
+    ids.sort_unstable_by_key(|(id, _)| **id);
+    let mut hasher = rustc_hash::FxHasher::default();
+    for (id, color) in ids {
+        hasher.write_u16(*id);
+        hasher.write_u32(*color);
+    }
+    hasher.finish()
 }
 
 #[derive(Clone, Copy)]

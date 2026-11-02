@@ -26,6 +26,9 @@ return module
 -- Real implementation examples:
 -- https://github.com/Conga0/Apotheosis/pull/45/commits/ebc4544a3614736d6e394a953ba58fa229e6aa81x
 
+-- See docs/mod_compat.md for ew_api.register_synced_entity / register_unsynced_entity,
+-- which add the ew_synced / ew_no_enemy_sync tags below for you.
+
 -- tags:
 -- player_unit, only on the local player, besides when a client fires a wand, just for the fire function
 -- ew_peer, on all players when not polied

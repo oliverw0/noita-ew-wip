@@ -38,6 +38,7 @@ use crate::{
         settings::Settings,
     },
     cli::Args,
+    join_check::{self, JoinAction, JoinCheck},
     lang::{set_current_locale, tr},
     lobby_code::{LobbyCode, LobbyError, LobbyKind},
     net::{
@@ -48,7 +49,9 @@ use crate::{
     },
     parse_connect_addr,
     paths::{self, Paths},
+    play_panel::{self, PlayAction, PlayView, SetupStatus},
     player_cosmetics::{PlayerPngDesc, display_player_skin},
+    session_panel::{self, SessionAction, SessionView},
     steam_helper,
     util::steam_helper::LobbyExtraData,
 };
@@ -76,6 +79,7 @@ enum AppState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectedMenu {
     Normal,
+    Session,
     Settings,
     Mods,
     BanList,
@@ -104,6 +108,12 @@ pub struct AppSavedState {
     pub random_ports: bool,
     pub public_lobby: bool,
     pub allow_friends: bool,
+    /// Play screen: host with a Steam lobby rather than over IP.
+    pub host_with_steam: bool,
+    /// Compare mods with the host right after joining, before the game starts.
+    pub show_join_check: bool,
+    /// Log game speed and chunk numbers every second, and the mod's frame timings.
+    pub log_performance: bool,
 }
 
 impl Default for AppSavedState {
@@ -121,6 +131,9 @@ impl Default for AppSavedState {
             random_ports: false,
             public_lobby: false,
             allow_friends: true,
+            host_with_steam: false,
+            show_join_check: true,
+            log_performance: false,
         }
     }
 }
@@ -133,7 +146,6 @@ pub struct App {
     app_saved_state: AppSavedState,
     run_save_state: SaveState,
     self_update: SelfUpdateManager,
-    lobby_id_field: String,
     args: Args,
     /// `true` if we haven't started noita automatically yet.
     can_start_automatically: bool,
@@ -154,6 +166,18 @@ pub struct App {
     proxylog: String,
     clipboard: Option<Clipboard>,
     paths: Paths,
+    /// Play screen's Setup rows, and when they were last checked.
+    setup_status: Option<(std::time::Instant, SetupStatus)>,
+    /// What we last joined, for "Reconnect after fixing". None when hosting.
+    join_target: Option<JoinTarget>,
+    /// The player chose "Join anyway" on the join check.
+    join_check_dismissed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum JoinTarget {
+    Ip(SocketAddr),
+    Steam(LobbyId),
 }
 
 impl Drop for App {
@@ -243,7 +267,6 @@ impl App {
             steam_state,
             app_saved_state: saved_state,
             self_update: SelfUpdateManager::new(),
-            lobby_id_field: "".to_string(),
             args,
             can_start_automatically: false,
             run_save_state,
@@ -264,6 +287,9 @@ impl App {
             proxylog: String::new(),
             clipboard: Clipboard::new().ok(),
             paths,
+            setup_status: None,
+            join_target: None,
+            join_check_dismissed: false,
         };
 
         if let Some(connect_to) = me.args.auto_connect_to {
@@ -351,6 +377,10 @@ impl App {
 
     fn change_state_to_netman(&mut self, netman: Arc<NetManager>, player_path: PathBuf) {
         self.copied_lobby = false;
+        self.join_check_dismissed = false;
+        netman
+            .log_performance
+            .store(self.app_saved_state.log_performance, Ordering::Relaxed);
         let handle = netman.clone().start(player_path);
         self.state = AppState::ConnectedLobby {
             netman: NetManStopOnDrop(netman, Some(handle)),
@@ -364,6 +394,7 @@ impl App {
     }
 
     fn start_server(&mut self) {
+        self.join_target = None;
         let bind_addr = SocketAddr::new("::".parse().unwrap(), DEFAULT_PORT);
         let peer = Peer::host(bind_addr, None).unwrap();
         let netman = NetManager::new(
@@ -399,6 +430,7 @@ impl App {
     }
 
     fn start_connect(&mut self, addr: SocketAddr) {
+        self.join_target = Some(JoinTarget::Ip(addr));
         let peer = Peer::connect(addr, None).unwrap();
         self.state = AppState::TangledConnecting { peer };
     }
@@ -416,6 +448,7 @@ impl App {
     }
 
     fn start_steam_host(&mut self) {
+        self.join_target = None;
         let lobby_type = if self.app_saved_state.public_lobby {
             steamworks::LobbyType::Public
         } else if self.app_saved_state.allow_friends {
@@ -463,6 +496,7 @@ impl App {
     }
 
     fn start_steam_connect(&mut self, id: LobbyId) {
+        self.join_target = Some(JoinTarget::Steam(id));
         let peer = steam_networking::SteamPeer::new_connect(
             id,
             self.steam_state.as_ref().unwrap().client.clone(),
@@ -496,9 +530,7 @@ impl App {
 
             let (rect, right_b_panel) =
                 rect.split_left_right_at_x(rect.width() - (50.0 + group_shrink * 2.0));
-            let (settings_rect, right) = rect.split_left_right_at_fraction(0.5);
-            let (steam_connect_rect, other_rect) = right.split_top_bottom_at_fraction(0.33);
-            let (ip_connect_rect, info_rect) = other_rect.split_top_bottom_at_fraction(0.5);
+            let (settings_rect, play_rect) = rect.split_left_right_at_fraction(0.38);
 
             ui.allocate_new_ui(
                 UiBuilder {
@@ -513,20 +545,6 @@ impl App {
                         if self.self_update.request_update {
                             self.state = AppState::SelfUpdate;
                         }
-                    });
-                },
-            );
-
-            ui.allocate_new_ui(
-                UiBuilder {
-                    max_rect: Some(info_rect.shrink(group_shrink)),
-                    ..Default::default()
-                },
-                |ui| {
-                    filled_group(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        // heading_with_underline(ui, tr("Info"));
-                        // ui.label(tr("info_stress_tests"));
                     });
                 },
             );
@@ -576,27 +594,15 @@ impl App {
             );
             ui.allocate_new_ui(
                 UiBuilder {
-                    max_rect: Some(steam_connect_rect.shrink(group_shrink)),
+                    max_rect: Some(play_rect.shrink(group_shrink)),
                     ..Default::default()
                 },
                 |ui| {
                     filled_group(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-
-                        self.panel_connect_by_steam(ui);
-                    });
-                },
-            );
-            ui.allocate_new_ui(
-                UiBuilder {
-                    max_rect: Some(ip_connect_rect.shrink(group_shrink)),
-                    ..Default::default()
-                },
-                |ui| {
-                    filled_group(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-
-                        self.panel_connect_by_ip(ui);
+                        ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.panel_play(ui));
                     });
                 },
             );
@@ -726,75 +732,91 @@ impl App {
         }
     }
 
-    fn panel_connect_by_steam(&mut self, ui: &mut Ui) {
-        heading_with_underline(ui, tr("connect_steam"));
-
-        match &self.steam_state {
-            Ok(_) => {
-                if ui.button(tr("connect_steam_create")).clicked() {
-                    self.set_settings();
-                    self.start_steam_host();
-                }
-                ui.checkbox(
-                    &mut self.app_saved_state.public_lobby,
-                    tr("Make-lobby-public"),
-                );
-                ui.checkbox(&mut self.app_saved_state.allow_friends, "Allow friends");
-                if ui.button(tr("connect_steam_connect")).clicked() {
-                    let id = self.clipboard.as_mut().and_then(|c| c.get_text().ok());
-                    match id {
-                        Some(id) => {
-                            self.set_settings();
-                            self.connect_to_steam_lobby(id);
-                        }
-                        None => self.notify_error(if self.clipboard.is_none() {
-                            "no clipboard"
-                        } else {
-                            "clipboard failed"
-                        }),
-                    }
-                }
-                if ui.button(tr("Open-lobby-list")).clicked() {
-                    self.show_lobby_list = true;
-                }
-
-                if cfg!(target_os = "linux") {
-                    ui.add_space(15.0);
-                    ui.label(tr("connect_steam_workaround_label"));
-                    ui.text_edit_singleline(&mut self.lobby_id_field);
-                    if ui.button(tr("connect_steam_connect_2")).clicked() {
-                        self.set_settings();
-                        self.connect_to_steam_lobby(self.lobby_id_field.clone());
-                    }
-                }
-            }
-            Err(err) => {
-                ui.label(format!("Could not init steam networking: {err}"));
-            }
+    fn refresh_setup_status(&mut self) {
+        let stale = self
+            .setup_status
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5));
+        if !stale {
+            return;
         }
+        let noita_found = self.paths.noita_exe.as_ref().is_some_and(|p| p.exists());
+        let mod_ok = self
+            .paths
+            .noita_quantew_install
+            .as_ref()
+            .is_some_and(|p| mod_manager::installed_mod_matches(p));
+        let mods = self
+            .paths
+            .noita_save
+            .as_ref()
+            .and_then(|s| mod_manager::get_mods(s).ok());
+        self.setup_status = Some((
+            std::time::Instant::now(),
+            SetupStatus::new(noita_found, mod_ok, mods.as_deref()),
+        ));
     }
 
-    fn panel_connect_by_ip(&mut self, ui: &mut Ui) {
-        heading_with_underline(ui, tr("connect_ip"));
-
-        ui.label(tr("ip_note"));
-        if ui.button(tr("ip_host")).clicked() {
-            self.set_settings();
-            self.start_server();
-        }
-
-        ui.text_edit_singleline(&mut self.app_saved_state.addr);
-        ui.add_enabled_ui(!self.app_saved_state.addr.trim().is_empty(), |ui| {
-            if ui.button(tr("ip_connect")).clicked() {
-                match parse_connect_addr(&self.app_saved_state.addr) {
-                    Ok(addr) => {
-                        self.set_settings();
-                        self.start_connect(addr);
+    fn panel_play(&mut self, ui: &mut Ui) {
+        self.refresh_setup_status();
+        let steam = match &self.steam_state {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        };
+        let steam_ok = steam.is_ok();
+        let Some((_, setup)) = &self.setup_status else {
+            return;
+        };
+        let action = play_panel::show(
+            ui,
+            PlayView {
+                host_with_steam: &mut self.app_saved_state.host_with_steam,
+                public_lobby: &mut self.app_saved_state.public_lobby,
+                allow_friends: &mut self.app_saved_state.allow_friends,
+                join_field: &mut self.app_saved_state.addr,
+                steam,
+                port: DEFAULT_PORT,
+                setup,
+            },
+        );
+        match action {
+            None => {}
+            Some(PlayAction::HostIp) => {
+                self.set_settings();
+                self.start_server();
+            }
+            Some(PlayAction::HostSteam) => {
+                self.set_settings();
+                self.start_steam_host();
+            }
+            Some(PlayAction::Join) => {
+                let text = self.app_saved_state.addr.trim().to_string();
+                let code: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                if steam_ok && LobbyCode::parse(&code).is_ok() {
+                    self.set_settings();
+                    self.connect_to_steam_lobby(text);
+                } else {
+                    match parse_connect_addr(&text) {
+                        Ok(addr) => {
+                            self.set_settings();
+                            self.start_connect(addr);
+                        }
+                        Err(err) => self.notify_error(err),
                     }
-                    Err(err) => self.notify_error(err),
                 }
             }
-        });
+            Some(PlayAction::PasteLobbyCode) => {
+                match self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                    Some(text) => self.app_saved_state.addr = text.trim().to_string(),
+                    None => self.notify_error(if self.clipboard.is_none() {
+                        "no clipboard"
+                    } else {
+                        "clipboard failed"
+                    }),
+                }
+            }
+            Some(PlayAction::OpenLobbyList) => self.show_lobby_list = true,
+        }
     }
 
     fn show_local_settings(&mut self, ui: &mut Ui) {
@@ -867,7 +889,7 @@ impl App {
         }
     }
 
-    fn set_fonts(ctx: &Context) {
+    pub(crate) fn set_fonts(ctx: &Context) {
         let mut font_definitions = FontDefinitions::default();
 
         font_definitions.font_data.insert(
@@ -968,6 +990,10 @@ impl App {
             } else {
                 ui.label(tr("noita_not_yet"));
             }
+            // Material ids follow mod load order, so a mismatch garbles terrain.
+            for warning in session_panel::setup_warnings(netman) {
+                ui.colored_label(Color32::YELLOW, warning);
+            }
         });
         egui::SidePanel::left("players")
             .resizable(false)
@@ -977,10 +1003,41 @@ impl App {
                 show_player_list(ui, netman);
             });
         let mut update_lobby_data = false;
+        let mut reconnect = false;
+        let join_check = (!netman.peer.is_host()
+            && self.app_saved_state.show_join_check
+            && !self.join_check_dismissed)
+            .then(|| {
+                let host = netman
+                    .peer_setup
+                    .lock()
+                    .unwrap()
+                    .get(&netman.peer.host_id())
+                    .cloned()?;
+                let target = match self.join_target {
+                    Some(JoinTarget::Ip(addr)) => addr.to_string(),
+                    Some(JoinTarget::Steam(_)) | None => "the host's lobby".to_string(),
+                };
+                Some(JoinCheck::compare(target, &host, &netman.my_setup()))
+            })
+            .flatten()
+            .filter(|check| check.differences() > 0);
         egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(check) = &join_check {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    match join_check::show(ui, check) {
+                        Some(JoinAction::Reconnect) => reconnect = true,
+                        Some(JoinAction::JoinAnyway) => self.join_check_dismissed = true,
+                        Some(JoinAction::Cancel) => goto_menu = true,
+                        None => {}
+                    }
+                });
+                return;
+            }
             ui.horizontal(|ui| {
                 let last = self.connected_menu;
                 ui.selectable_value(&mut self.connected_menu, ConnectedMenu::Normal, "Lobby");
+                ui.selectable_value(&mut self.connected_menu, ConnectedMenu::Session, "Session");
                 ui.selectable_value(
                     &mut self.connected_menu,
                     ConnectedMenu::Settings,
@@ -1020,16 +1077,8 @@ impl App {
                     ui.selectable_value(&mut self.connected_menu, ConnectedMenu::Mods, "Mod List");
                 }
                 if last == ConnectedMenu::Settings && last != self.connected_menu {
-                    let new_settings = self.app_saved_state.game_settings.clone();
-                    *netman.pending_settings.lock().unwrap() = new_settings.clone();
+                    push_pending_settings(&self.app_saved_state.game_settings, netman);
                     update_lobby_data = true;
-                    let mut old_settings = netman.settings.lock().unwrap().clone();
-                    old_settings.progress.clear();
-                    old_settings.seed = new_settings.seed;
-                    old_settings.world_num = new_settings.world_num;
-                    netman
-                        .dirty
-                        .store(old_settings != new_settings, Ordering::Relaxed)
                 }
                 ui.add_space(ui.available_width() - 56.0);
                 if ui.button("Back out").clicked() {
@@ -1156,6 +1205,25 @@ impl App {
                         self.connected_menu = ConnectedMenu::Normal
                     }
                 }
+                ConnectedMenu::Session => {
+                    let mut view = SessionView::from_netman(netman);
+                    if netman.peer.is_host() {
+                        view.ranking_next = self
+                            .app_saved_state
+                            .game_settings
+                            .rank_by_game_speed
+                            .unwrap_or(false);
+                    }
+                    let action = ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| session_panel::show(ui, &view))
+                        .inner;
+                    if let Some(SessionAction::SetRanking(on)) = action {
+                        self.app_saved_state.game_settings.rank_by_game_speed = Some(on);
+                        push_pending_settings(&self.app_saved_state.game_settings, netman);
+                        update_lobby_data = true;
+                    }
+                }
                 ConnectedMenu::Map => self.map.ui(ui, netman, ctx),
                 ConnectedMenu::BanList => {
                     let mut ban_list = netman.ban_list.lock().unwrap();
@@ -1172,6 +1240,24 @@ impl App {
                 }
                 ConnectedMenu::Settings => {
                     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        if netman.peer.is_host() {
+                            self.app_saved_state
+                                .game_settings
+                                .show_authority_editor(ui, true);
+                        } else {
+                            netman
+                                .settings
+                                .lock()
+                                .unwrap()
+                                .show_authority_editor(ui, false);
+                        }
+                        ui.separator();
+                        if show_diagnostics_settings(ui, &mut self.app_saved_state) {
+                            netman
+                                .log_performance
+                                .store(self.app_saved_state.log_performance, Ordering::Relaxed);
+                        }
+                        ui.separator();
                         if netman.peer.is_host() {
                             self.app_saved_state.game_settings.show_editor(ui, true);
                         } else {
@@ -1288,10 +1374,55 @@ impl App {
                 netman.update_lobby_data(data);
             }
         }
-        if goto_menu {
+        if goto_menu || reconnect {
             self.state = AppState::Connect;
         }
+        if reconnect {
+            // The old connection is closed by now; the new one re-reads our
+            // mod list, so changes made in Noita's Mods menu are picked up.
+            match self.join_target {
+                Some(JoinTarget::Ip(addr)) => self.start_connect(addr),
+                Some(JoinTarget::Steam(id)) => self.start_steam_connect(id),
+                None => {}
+            }
+        }
     }
+}
+
+/// The host's edited settings become the next run's, and the lobby is told
+/// whether anything changed.
+fn push_pending_settings(new_settings: &GameSettings, netman: &NetManager) {
+    *netman.pending_settings.lock().unwrap() = new_settings.clone();
+    let mut old_settings = netman.settings.lock().unwrap().clone();
+    old_settings.progress.clear();
+    old_settings.seed = new_settings.seed;
+    old_settings.world_num = new_settings.world_num;
+    netman
+        .dirty
+        .store(old_settings != *new_settings, Ordering::Relaxed)
+}
+
+/// The "Diagnostics" section of the Settings tab. Local to this PC. Returns
+/// true when the performance log setting changed.
+pub(crate) fn show_diagnostics_settings(ui: &mut Ui, saved: &mut AppSavedState) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new("Diagnostics").strong());
+    ui.add_space(4.0);
+    crate::game_settings::setting_row(
+        ui,
+        "Write a performance log",
+        "Game speed and chunk numbers to the proxy log every second, and frame timings to Noita's log.",
+        |ui| changed = ui.checkbox(&mut saved.log_performance, "").changed(),
+    );
+    crate::game_settings::setting_row(
+        ui,
+        "Show the mod check when joining",
+        "Compares mods, load order and materials with the host.",
+        |ui| {
+            ui.checkbox(&mut saved.show_join_check, "");
+        },
+    );
+    changed
 }
 
 impl eframe::App for App {

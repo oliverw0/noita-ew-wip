@@ -35,10 +35,39 @@ function util.print_error(error)
     print("---err end---")
 end
 
-function util.prepend(file, target, text)
+-- Text patches run once at startup. When another mod (or a game update) has
+-- changed or removed the file we patch, the patch is skipped rather than
+-- crashing the whole mod, but it is logged once so a missing patch is visible
+-- in logger.txt instead of showing up later as a desync.
+local reported_patch_misses = {}
+
+local function report_patch_miss(kind, file, target)
+    local key = kind .. "\0" .. file .. "\0" .. tostring(target)
+    if reported_patch_misses[key] then
+        return
+    end
+    reported_patch_misses[key] = true
+    print("EW patch skipped (" .. kind .. "): " .. file .. " <- " .. tostring(target))
+end
+
+-- Content of a file we are about to patch, or nil (logged) if it is missing.
+local function patch_target_content(kind, file, target)
     local content = ModTextFileGetContent(file)
+    if content == nil or content == "" then
+        report_patch_miss(kind .. ", file missing", file, target)
+        return nil
+    end
+    return content
+end
+
+function util.prepend(file, target, text)
+    local content = patch_target_content("prepend", file, target)
+    if content == nil then
+        return
+    end
     local first, last = content:find(target, 0, true)
     if not first then
+        report_patch_miss("prepend, anchor not found", file, target)
         return
     end
     local before = content:sub(1, first - 1)
@@ -201,6 +230,9 @@ end
 
 util.load_ents_tags = util.cached_fn(function(path)
     local text = ModTextFileGetContent(path)
+    if text == nil then
+        return {}
+    end
     local tags_string = string.match(text, [[tags="(.-)"]])
 
     -- print("Path", path, "Tags string: ", tostring(tags_string))
@@ -231,9 +263,14 @@ function util.load_ephemerial(path, x, y)
 end
 
 function util.replace_text_in(filename, pattern, to)
-    local initial_text = ModTextFileGetContent(filename)
-    local res_text = string.gsub(initial_text, pattern, to)
-    if initial_text ~= res_text then
+    local initial_text = patch_target_content("replace", filename, pattern)
+    if initial_text == nil then
+        return
+    end
+    local res_text, count = string.gsub(initial_text, pattern, to)
+    if count == 0 then
+        report_patch_miss("replace, pattern not found", filename, pattern)
+    elseif initial_text ~= res_text then
         ModTextFileSetContent(filename, res_text)
         --print(" Replaced text in " .. filename)
     end
@@ -265,7 +302,10 @@ function util.add_tag_to(filename, tag)
     table.insert(current_tags, tag)
 
     --print(" Adding tag " .. tag .. " to " .. filename)
-    local content = ModTextFileGetContent(filename)
+    local content = patch_target_content("add tag", filename, tag)
+    if content == nil then
+        return
+    end
     content = string.gsub(content, "Entity(.-)>", function(inner)
         local changed_tags = false
         inner = string.gsub(inner, [[tags="(.-)"]], function(tags)

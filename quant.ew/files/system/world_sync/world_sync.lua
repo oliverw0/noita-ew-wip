@@ -14,12 +14,13 @@ local world_sync = {}
 -- is the most expensive thing on the receive path. The native implementation
 -- calls the same NoitaPatcher-resolved game functions.
 --
--- Off by default: it mutates the live pixel grid and has not been verified in a
--- real two-player session yet, so it is opt-in until it has been. The setting
--- is also the way to turn it back off without shipping a new build.
-local use_rust_decode = ModSettingGet("quant.ew.rust_world_decode")
+-- On by default. The setting is the way to turn it back off without shipping a
+-- new build; it is read once here, so a change applies on the next game start.
+-- It replaced quant.ew.rust_world_decode, which defaulted to off - a new id so
+-- that value, saved by anyone who ever loaded that build, is not carried over.
+local use_rust_decode = ModSettingGet("quant.ew.native_world_decode")
 if use_rust_decode == nil then
-    use_rust_decode = false
+    use_rust_decode = true
 end
 local rust_decode_ready = false
 
@@ -263,7 +264,9 @@ function world_sync.on_world_update()
     end
     wait = nil
     update_fps_penalty()
-    int = math.floor(tonumber(ModSettingGet("quant.ew.world_sync") or 4) or 4 + 0.5)
+    -- `x or 4 + 0.5` binds as `x or 4.5`, so this used to floor the setting
+    -- (3.7 -> 3) instead of rounding it, and a 0 would make every `% int` below NaN.
+    int = math.max(1, math.floor((tonumber(ModSettingGet("quant.ew.world_sync")) or 4) + 0.5))
     local cx, cy = GameGetCameraPos()
     cx, cy = math.floor(cx / CHUNK_SIZE), math.floor(cy / CHUNK_SIZE)
     local player_data = ctx.my_player

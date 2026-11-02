@@ -1,4 +1,8 @@
-use super::{omni::OmniPeerId, world::WorldNetMessage};
+use super::{
+    omni::OmniPeerId,
+    peer_stats::{PeerHealth, PeerSetup},
+    world::WorldNetMessage,
+};
 use crate::net::world::world_model::{ChunkCoord, ChunkData};
 use crate::{GameSettings, player_cosmetics::PlayerPngDesc};
 use bitcode::{Decode, Encode};
@@ -16,13 +20,24 @@ pub(crate) struct MessageRequest<T> {
 pub(crate) enum NetMsg {
     Welcome,
     RequestMods,
-    Mods { mods: Vec<String> },
+    Mods {
+        mods: Vec<String>,
+    },
     EndRun,
     Kick,
-    PeerDisconnected { id: OmniPeerId },
-    StartGame { settings: GameSettings, init: bool },
-    ModRaw { data: Vec<u8> },
-    ModCompressed { data: Vec<u8> },
+    PeerDisconnected {
+        id: OmniPeerId,
+    },
+    StartGame {
+        settings: GameSettings,
+        init: bool,
+    },
+    ModRaw {
+        data: Vec<u8>,
+    },
+    ModCompressed {
+        data: Vec<u8>,
+    },
     WorldMessage(WorldNetMessage),
     PlayerColor(PlayerPngDesc, bool, Option<OmniPeerId>, String),
     RemoteMsg(shared::RemoteMessage),
@@ -38,6 +53,13 @@ pub(crate) enum NetMsg {
     AudioData(Vec<Vec<u8>>, bool, i32, i32, f32),
     MapData(FxHashMap<ChunkCoord, ChunkData>),
     MatData(FxHashMap<u16, u32>),
+    // New variants go last, so the ones above keep their wire tags.
+    /// Once a second: how fast this peer's game is running. Display only;
+    /// ranked authority uses each peer's own tier locally.
+    PeerHealth(PeerHealth),
+    /// Sent to each peer on connect, and to everyone once our game has loaded
+    /// its materials: version, enabled mods in load order, material hash.
+    PeerSetup(PeerSetup),
 }
 
 impl From<MessageRequest<WorldNetMessage>> for MessageRequest<NetMsg> {
