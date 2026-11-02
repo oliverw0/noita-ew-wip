@@ -30,6 +30,9 @@ use super::{
 
 pub mod world_model;
 
+#[cfg(test)]
+mod sim_tests;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum WorldUpdateKind {
     Update(NoitaWorldUpdate),
@@ -336,19 +339,27 @@ impl WorldManager {
     }
 
     pub(crate) fn add_end(&mut self, priority: u8, pos: &[i32]) {
-        let updated_chunks = self
+        // Every chunk Noita sent us this frame goes through the authority
+        // bookkeeping; only the ones whose pixels changed have anything to send.
+        let touched_chunks = self
             .outbound_model
-            .updated_chunks()
+            .touched_chunks()
             .iter()
             .copied()
             .collect::<Vec<_>>();
         self.current_update += 1;
-        let chunks_to_send: Vec<Vec<(OmniPeerId, u8)>> = updated_chunks
+        let chunks_to_send: Vec<Vec<(OmniPeerId, u8)>> = touched_chunks
             .iter()
-            .map(|chunk| self.chunk_updated_locally(*chunk, priority, pos))
+            .map(|chunk| {
+                let dirty = self.outbound_model.updated_chunks().contains(chunk);
+                self.chunk_updated_locally(*chunk, priority, pos, dirty)
+            })
             .collect();
         let mut chunk_packet: HashMap<OmniPeerId, Vec<(ChunkDelta, u8)>> = HashMap::new();
-        for (chunk, who_sending) in updated_chunks.iter().zip(chunks_to_send.iter()) {
+        for (chunk, who_sending) in touched_chunks.iter().zip(chunks_to_send.iter()) {
+            if who_sending.is_empty() {
+                continue;
+            }
             let Some(delta) = self.outbound_model.get_chunk_delta(*chunk, false) else {
                 continue;
             };
@@ -377,6 +388,7 @@ impl WorldManager {
         chunk: ChunkCoord,
         priority: u8,
         pos: &[i32],
+        dirty: bool,
     ) -> Vec<(OmniPeerId, u8)> {
         if pos.len() == 6 {
             self.my_pos = (pos[0], pos[1]);
@@ -449,10 +461,11 @@ impl WorldManager {
                 new_authority,
                 stop_sending,
             } => {
-                let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false) else {
-                    return Vec::new();
-                };
-                if *pri != priority {
+                // A chunk with no changed pixels still goes through here, so that
+                // priority changes and a pending hand-over are noticed. Building
+                // a delta walks the whole chunk, so only do it when it is used.
+                let priority_changed = *pri != priority;
+                if priority_changed {
                     *pri = priority;
                     emit_queue.push((
                         Destination::Host,
@@ -480,16 +493,23 @@ impl WorldManager {
                         // calls reset_change_tracking() right after and those
                         // pixels would never be sent again.
                         if new_auth == Some(listener) {
+                            let Some(delta) = self.outbound_model.get_chunk_delta(chunk, false)
+                            else {
+                                return Vec::new();
+                            };
                             new_auth_got = true;
                             emit_queue.push((
                                 Destination::Peer(listener),
                                 WorldNetMessage::ListenUpdate {
-                                    delta: delta.clone(),
+                                    delta,
                                     priority,
                                     take_auth: true,
                                 },
                             ));
-                        } else {
+                        } else if dirty || priority_changed {
+                            // Listeners learn our priority from these; without
+                            // an (empty) update on a static chunk they would
+                            // keep comparing against a stale one forever.
                             chunks_to_send.push((listener, priority));
                         }
                     }
