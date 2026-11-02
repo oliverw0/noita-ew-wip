@@ -433,6 +433,15 @@ fn is_mod_ok(mod_path: &Path) -> eyre::Result<bool> {
     Ok(true)
 }
 
+/// Whether the installed mod matches this proxy's version, without logging.
+/// For the Play screen's Setup row, which checks every few seconds.
+pub(crate) fn installed_mod_matches(mod_path: &Path) -> bool {
+    fs::read_to_string(mod_path.join("files/version.lua"))
+        .ok()
+        .and_then(|v| Version::parse_from_mod(&v))
+        == Some(Version::current())
+}
+
 fn check_noita_exe_path_valid(game_path: &Path) -> bool {
     game_path.ends_with("noita.exe") && game_path.exists()
 }

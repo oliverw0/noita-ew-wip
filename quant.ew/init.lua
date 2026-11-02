@@ -151,6 +151,7 @@ local function load_modules()
     if ctx.proxy_opt.pvp then
         ctx.load_system("pvp")
     end
+    dofile_once("mods/quant.ew/files/compat/compat.lua").load_all()
 end
 
 local function load_extra_modules()

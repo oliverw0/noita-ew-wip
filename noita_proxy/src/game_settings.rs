@@ -1,7 +1,7 @@
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-use eframe::egui::{Color32, DragValue, Slider, TextEdit, Ui};
+use eframe::egui::{Align, Color32, DragValue, Layout, RichText, Slider, TextEdit, Ui};
 
 use std::fmt::Display;
 use std::str::FromStr;
@@ -46,6 +46,16 @@ pub struct GameSettings {
     pub timed: Option<bool>,
     pub local_health_alternate_dont_run: Option<bool>,
     pub revive_on_drop: Option<bool>,
+    /// Experimental: let a peer's measured game speed break ties for chunk
+    /// authority. Lobby-wide, since every peer must compare priorities on the
+    /// same scale.
+    pub rank_by_game_speed: Option<bool>,
+    /// Below this game speed (percent) a player counts as slow.
+    pub rank_slow_below_pct: Option<u32>,
+    /// A new speed tier must hold this long (seconds) before it applies.
+    pub rank_tier_hold_secs: Option<u32>,
+    /// Minimum time (seconds) before ranking can move a chunk to a new writer again.
+    pub rank_handover_cooldown_secs: Option<u32>,
 }
 
 pub struct DefaultSettings {
@@ -81,6 +91,10 @@ pub struct DefaultSettings {
     pub timed: bool,
     pub local_health_alternate_dont_run: bool,
     pub revive_on_drop: bool,
+    pub rank_by_game_speed: bool,
+    pub rank_slow_below_pct: u32,
+    pub rank_tier_hold_secs: u32,
+    pub rank_handover_cooldown_secs: u32,
 }
 
 impl Default for DefaultSettings {
@@ -118,6 +132,10 @@ impl Default for DefaultSettings {
             timed: true,
             local_health_alternate_dont_run: false,
             revive_on_drop: false,
+            rank_by_game_speed: false,
+            rank_slow_below_pct: 60,
+            rank_tier_hold_secs: 10,
+            rank_handover_cooldown_secs: 5,
         }
     }
 }
@@ -177,6 +195,82 @@ impl FromStr for GameMode {
 }
 
 impl GameSettings {
+    /// The "Authority" section: ranking by game speed and its three limits.
+    /// Lobby-wide, so only the host can change it.
+    pub fn show_authority_editor(&mut self, ui: &mut Ui, enabled: bool) {
+        let def = DefaultSettings::default();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Authority").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("The three limits below apply only when ranking is on")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            let mut ranking = self.rank_by_game_speed.unwrap_or(def.rank_by_game_speed);
+            setting_row(
+                ui,
+                "Rank players by game speed",
+                "Slow players keep their own chunk; faster players take ties.",
+                |ui| {
+                    if ui.checkbox(&mut ranking, "").changed() {
+                        self.rank_by_game_speed = Some(ranking);
+                    }
+                },
+            );
+            ui.add_enabled_ui(ranking, |ui| {
+                let mut slow = self.rank_slow_below_pct.unwrap_or(def.rank_slow_below_pct);
+                setting_row(
+                    ui,
+                    "Slow below",
+                    "Placeholder; tune from real session logs.",
+                    |ui| {
+                        if ui
+                            .add(Slider::new(&mut slow, 20..=95).suffix("% game speed"))
+                            .changed()
+                        {
+                            self.rank_slow_below_pct = Some(slow);
+                        }
+                    },
+                );
+                let mut hold = self.rank_tier_hold_secs.unwrap_or(def.rank_tier_hold_secs);
+                setting_row(
+                    ui,
+                    "Hold a tier for",
+                    "Stops authority flipping on a single hitch.",
+                    |ui| {
+                        if ui
+                            .add(Slider::new(&mut hold, 2..=40).suffix(" seconds"))
+                            .changed()
+                        {
+                            self.rank_tier_hold_secs = Some(hold);
+                        }
+                    },
+                );
+                let mut cooldown = self
+                    .rank_handover_cooldown_secs
+                    .unwrap_or(def.rank_handover_cooldown_secs);
+                setting_row(
+                    ui,
+                    "Handover cooldown",
+                    "Minimum time before a chunk can change writer again.",
+                    |ui| {
+                        if ui
+                            .add(Slider::new(&mut cooldown, 0..=40).suffix(" seconds"))
+                            .changed()
+                        {
+                            self.rank_handover_cooldown_secs = Some(cooldown);
+                        }
+                    },
+                );
+            });
+        });
+    }
+
     pub fn show_editor(&mut self, ui: &mut Ui, enabled: bool) {
         ui.add_enabled_ui(enabled, |ui| {
             let def = DefaultSettings::default();
@@ -578,4 +672,22 @@ impl GameSettings {
             }
         });
     }
+}
+
+/// One settings line: label and a short description on the left, the control
+/// on the right.
+pub(crate) fn setting_row(
+    ui: &mut Ui,
+    label: &str,
+    description: &str,
+    control: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(label);
+            ui.label(RichText::new(description).small().weak());
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(6.0);
 }

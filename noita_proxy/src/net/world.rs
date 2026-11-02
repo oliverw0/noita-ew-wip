@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{cmp, env, mem, thread};
 use tracing::{debug, info, warn};
 use wide::f32x8;
@@ -26,6 +26,7 @@ use super::{
     CellType, ExplosionData,
     messages::{Destination, MessageRequest},
     omni::OmniPeerId,
+    peer_stats::SpeedTier,
 };
 
 pub mod world_model;
@@ -210,6 +211,14 @@ pub(crate) struct WorldManager {
     explosion_data: Vec<(usize, usize, ExTarget, u64)>,
     explosion_heap: Vec<ExplosionData>,
     tx: Sender<(ChunkCoord, ChunkData)>,
+    /// This peer's game-speed tier when ranking by game speed is on, None when
+    /// it is off (the default: ring priority alone decides, as it always has).
+    speed_tier: Option<SpeedTier>,
+    /// With ranking on: how long after we take a chunk before ranking may move
+    /// it on again. Requests for the chunk a player stands in are exempt.
+    handover_cooldown: Duration,
+    /// When we last became the authority of each chunk.
+    authority_since: FxHashMap<ChunkCoord, Instant>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -287,6 +296,9 @@ impl WorldManager {
                     explosion_pointer: Default::default(),
                     explosion_data: Default::default(),
                     explosion_heap: Default::default(),
+                    speed_tier: None,
+                    handover_cooldown: Duration::ZERO,
+                    authority_since: Default::default(),
                     tx,
                 },
                 rx,
@@ -319,6 +331,9 @@ impl WorldManager {
                     explosion_pointer: Default::default(),
                     explosion_data: Default::default(),
                     explosion_heap: Default::default(),
+                    speed_tier: None,
+                    handover_cooldown: Duration::ZERO,
+                    authority_since: Default::default(),
                     tx: fx,
                 },
                 rx,
@@ -338,7 +353,43 @@ impl WorldManager {
             .apply_noita_update(&update, &mut self.is_storage_recent);
     }
 
+    /// Set by the net loop about once a second. Every peer in the lobby has
+    /// to agree on whether this is Some, since it changes the priority scale.
+    pub(crate) fn set_speed_tier(&mut self, tier: Option<SpeedTier>, handover_cooldown: Duration) {
+        self.speed_tier = tier;
+        self.handover_cooldown = handover_cooldown;
+    }
+
+    /// Who writes each chunk we have loaded (us, or the authority we listen
+    /// to), and the chunk our player stands in. For the Session tab's map.
+    pub(crate) fn chunk_writers(&self) -> (Option<ChunkCoord>, Vec<(ChunkCoord, OmniPeerId)>) {
+        let me = (self.my_pos.0 > i32::MIN / 2).then_some(ChunkCoord(self.my_pos.0, self.my_pos.1));
+        let writers = self
+            .chunk_state
+            .iter()
+            .filter_map(|(&c, state)| match state {
+                ChunkState::Authority { .. } => Some((c, self.my_peer_id)),
+                ChunkState::Listening { authority, .. }
+                | ChunkState::WantToGetAuth { authority, .. } => Some((c, *authority)),
+                _ => None,
+            })
+            .collect();
+        (me, writers)
+    }
+
+    /// Chunks this peer is currently the single writer for.
+    pub(crate) fn authority_chunk_count(&self) -> usize {
+        self.chunk_state
+            .values()
+            .filter(|s| matches!(s, ChunkState::Authority { .. }))
+            .count()
+    }
+
     pub(crate) fn add_end(&mut self, priority: u8, pos: &[i32]) {
+        let priority = match self.speed_tier {
+            Some(tier) => tier.effective_priority(priority),
+            None => priority,
+        };
         // Every chunk Noita sent us this frame goes through the authority
         // bookkeeping; only the ones whose pixels changed have anything to send.
         let touched_chunks = self
@@ -477,7 +528,12 @@ impl WorldManager {
                     if new.1 >= priority {
                         *new_authority = None;
                         *stop_sending = false
-                    } else {
+                    } else if !handover_on_cooldown(
+                        self.speed_tier,
+                        self.authority_since.get(&chunk),
+                        self.handover_cooldown,
+                        new.1,
+                    ) {
                         new_auth = Some(new.0)
                     }
                 } else {
@@ -650,6 +706,7 @@ impl WorldManager {
         self.chunk_state.retain(|chunk, state| {
             let retain = *state != ChunkState::UnloadPending;
             if !retain {
+                self.authority_since.remove(chunk);
                 // Models are basically caches, no need to keep the chunk around in them.
                 self.inbound_model.forget_chunk(*chunk);
                 self.outbound_model.forget_chunk(*chunk);
@@ -678,6 +735,7 @@ impl WorldManager {
         self.chunk_last_update.clear();
         self.chunk_state.clear();
         self.is_storage_recent.clear();
+        self.authority_since.clear();
     }
 
     pub(crate) fn get_emitted_msgs(&mut self) -> Vec<MessageRequest<WorldNetMessage>> {
@@ -860,6 +918,7 @@ impl WorldManager {
             } => {
                 self.chunk_state
                     .insert(chunk, ChunkState::authority(priority));
+                self.authority_since.insert(chunk, Instant::now());
                 self.last_request_priority.remove(&chunk);
                 if let Some(chunk_data) = chunk_data {
                     self.inbound_model.apply_chunk_data(chunk, &chunk_data);
@@ -1141,6 +1200,7 @@ impl WorldManager {
                 listeners,
             } => {
                 debug!("Transfer ok");
+                self.authority_since.insert(chunk, Instant::now());
                 if let Some(chunk_data) = chunk_data {
                     self.inbound_model.apply_chunk_data(chunk, &chunk_data);
                     self.outbound_model.apply_chunk_data(chunk, &chunk_data);
@@ -2408,6 +2468,20 @@ fn create_image(chunk: ChunkData, materials: &FxHashMap<u16, u32>) -> RgbaImage 
     }
     image
 }
+/// With ranking on, a chunk we only just took stays with us for the cooldown,
+/// unless the peer asking for it stands in it (priority 0). The pending
+/// request is kept, so the handover happens once the cooldown is over.
+fn handover_on_cooldown(
+    speed_tier: Option<SpeedTier>,
+    authority_since: Option<&Instant>,
+    cooldown: Duration,
+    new_priority: u8,
+) -> bool {
+    speed_tier.is_some()
+        && new_priority != 0
+        && authority_since.is_some_and(|t| t.elapsed() < cooldown)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_process_chunk(
     chunk_x: i32,

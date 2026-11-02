@@ -60,6 +60,10 @@ directories = "6.0.0"
 winapi = { version = "0.3.9", features = ["wincon"] }
 
 [dev-dependencies]
+# Renders the proxy's panels to PNG in an ignored test (render_ui_screens).
+egui_kittest = { version = "0.31.1", features = ["wgpu"] }
+# egui_kittest turns on egui's accesskit; egui-winit has to match or it fails to build.
+egui-winit = { version = "0.31.1", default-features = false, features = ["accesskit"] }
 serial_test = "3.2.0"
 
 [build-dependencies]

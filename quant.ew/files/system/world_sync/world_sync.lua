@@ -217,7 +217,9 @@ function world_sync.on_world_update()
         return
     end
     wait = nil
-    int = math.floor(tonumber(ModSettingGet("quant.ew.world_sync") or 4) or 4 + 0.5)
+    -- `x or 4 + 0.5` binds as `x or 4.5`, so this used to floor the setting
+    -- (3.7 -> 3) instead of rounding it, and a 0 would make every `% int` below NaN.
+    int = math.max(1, math.floor((tonumber(ModSettingGet("quant.ew.world_sync")) or 4) + 0.5))
     local cx, cy = GameGetCameraPos()
     cx, cy = math.floor(cx / CHUNK_SIZE), math.floor(cy / CHUNK_SIZE)
     local player_data = ctx.my_player

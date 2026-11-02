@@ -11,6 +11,7 @@
 //! numbers.
 
 use super::*;
+use crate::net::peer_stats::SpeedTier;
 use crate::net::world::world_model::encoding::{PixelRunner, RawPixel};
 use bitcode::encode;
 
@@ -369,4 +370,247 @@ fn sim_forgotten_chunk_is_not_rerequested() {
         p.mgr.chunk_state.get(&c).is_none(),
         "forgotten chunk got a state entry again"
     );
+}
+
+// --- Ranking by game speed (off by default) ---------------------------------
+
+impl Sim {
+    /// Ranking is lobby-wide: every peer gets a tier, or none does.
+    fn set_tiers(&mut self, tiers: &[(OmniPeerId, SpeedTier)]) {
+        for &(id, t) in tiers {
+            self.peer(id).mgr.set_speed_tier(Some(t), Duration::ZERO);
+        }
+    }
+
+    fn is_authority(&mut self, id: OmniPeerId, c: ChunkCoord) -> bool {
+        matches!(
+            self.peer(id).mgr.chunk_state.get(&c),
+            Some(ChunkState::Authority { .. })
+        )
+    }
+
+    /// A frame in which only some peers' games advance: the others are running
+    /// slow and miss it. Messages still flow to everyone.
+    fn frame_only(&mut self, ticking: &[OmniPeerId]) {
+        for i in 0..self.peers.len() {
+            if !ticking.contains(&self.peers[i].id) {
+                continue;
+            }
+            let (watched, pos) = {
+                let p = &self.peers[i];
+                (p.chunks_watched.clone(), p.pos)
+            };
+            for (c, pri) in watched {
+                let up = self.peers[i].game.encode(c);
+                let p = &mut self.peers[i];
+                p.mgr.add_update(up);
+                p.mgr.add_end(pri, &[pos.0, pos.1, pos.0, pos.1, 0, 0]);
+            }
+            self.peers[i].mgr.update();
+        }
+        self.pump();
+        for p in self.peers.iter_mut() {
+            if !ticking.contains(&p.id) {
+                continue;
+            }
+            for bytes in p.mgr.get_noita_updates() {
+                p.game.apply(&bytes);
+            }
+        }
+    }
+}
+
+/// Without ranking the nearer (slow) host keeps the shared chunk; with it, the
+/// fast client one ring further out takes it, and its edits reach the host.
+#[test]
+fn sim_ranked_fast_peer_takes_shared_chunk() {
+    for ranked in [false, true] {
+        let mut sim = Sim::new(2);
+        let c = ChunkCoord(0, 0);
+        if ranked {
+            sim.set_tiers(&[(HOST, SpeedTier::Slow), (CLIENT, SpeedTier::Fast)]);
+        }
+        sim.peer(HOST).chunks_watched = vec![(c, 1)];
+        sim.peer(CLIENT).chunks_watched = vec![(c, 2)];
+        sim.frames(20);
+        assert_eq!(sim.is_authority(CLIENT, c), ranked, "ranked={ranked}");
+        assert_eq!(sim.is_authority(HOST, c), !ranked, "ranked={ranked}");
+        if ranked {
+            sim.peer(CLIENT).game.set(c, 7, 7, 5);
+            sim.frames(8);
+            assert_eq!(
+                sim.peer(HOST).game.get(c, 7, 7),
+                5,
+                "fast writer's edit lost"
+            );
+        }
+    }
+}
+
+/// A slow player always keeps the chunk they stand in, however fast the
+/// neighbour is.
+#[test]
+fn sim_ranked_slow_peer_keeps_own_chunk() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.set_tiers(&[(HOST, SpeedTier::Slow), (CLIENT, SpeedTier::Fast)]);
+    sim.peer(HOST).chunks_watched = vec![(c, 0)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 1)];
+    sim.frames(20);
+    assert!(sim.is_authority(HOST, c));
+    sim.peer(HOST).game.set(c, 3, 4, 6);
+    sim.frames(8);
+    assert_eq!(sim.peer(CLIENT).game.get(c, 3, 4), 6);
+}
+
+/// Two rings apart, ring still wins: a slow peer nearby is not displaced by a
+/// fast one far away.
+#[test]
+fn sim_ranked_ring_comes_first() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.set_tiers(&[(HOST, SpeedTier::Slow), (CLIENT, SpeedTier::Fast)]);
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 3)];
+    sim.frames(20);
+    assert!(sim.is_authority(HOST, c));
+}
+
+/// Tiers flip back and forth (as they would at most once per hold period).
+/// Each flip moves authority once and then the network goes quiet again: no
+/// ping-pong, and every edit made by the current writer reaches the other.
+#[test]
+fn sim_ranked_tier_flips_settle_without_lost_edits() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 1)];
+    for round in 0..6u16 {
+        let (fast, slow) = if round % 2 == 0 {
+            (CLIENT, HOST)
+        } else {
+            (HOST, CLIENT)
+        };
+        sim.set_tiers(&[(fast, SpeedTier::Fast), (slow, SpeedTier::Slow)]);
+        sim.frames(20);
+        assert!(
+            sim.is_authority(fast, c),
+            "round {round}: fast peer not writer"
+        );
+        assert!(!sim.is_authority(slow, c), "round {round}: two writers");
+        let before = sim.traffic.messages;
+        sim.frames(30);
+        assert_eq!(
+            sim.traffic.messages, before,
+            "round {round}: authority still moving after settling"
+        );
+        let mat = 10 + round;
+        sim.peer(fast).game.set(c, round as usize, 9, mat);
+        sim.frames(8);
+        assert_eq!(
+            sim.peer(slow).game.get(c, round as usize, 9),
+            mat,
+            "round {round}: writer's edit lost"
+        );
+    }
+}
+
+/// The slow peer really is slow here: its game only advances every third
+/// frame. The fast peer takes the shared chunk anyway and its edits reach the
+/// slow peer once it catches up.
+#[test]
+fn sim_ranked_with_a_lagging_peer_converges() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.set_tiers(&[(HOST, SpeedTier::Slow), (CLIENT, SpeedTier::Fast)]);
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 2)];
+    for f in 0..60 {
+        if f % 3 == 0 {
+            sim.frame();
+        } else {
+            sim.frame_only(&[CLIENT]);
+        }
+    }
+    assert!(sim.is_authority(CLIENT, c));
+    for i in 0..20usize {
+        sim.peer(CLIENT).game.set(c, i, 50, 7);
+        if i % 3 == 0 {
+            sim.frame();
+        } else {
+            sim.frame_only(&[CLIENT]);
+        }
+    }
+    sim.frames(6);
+    for i in 0..20usize {
+        assert_eq!(sim.peer(HOST).game.get(c, i, 50), 7, "edit {i} lost");
+    }
+}
+
+/// A steady (not fast) peer one ring out also takes the shared chunk from a
+/// slow one.
+#[test]
+fn sim_ranked_steady_peer_takes_from_slow() {
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.set_tiers(&[(HOST, SpeedTier::Slow), (CLIENT, SpeedTier::Steady)]);
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 2)];
+    sim.frames(20);
+    assert!(sim.is_authority(CLIENT, c));
+}
+
+/// With a handover cooldown, a chunk that just changed writer because of
+/// ranking stays put until the cooldown is over, then moves.
+#[test]
+fn sim_ranked_handover_cooldown() {
+    let cooldown = Duration::from_millis(300);
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    let set = |sim: &mut Sim, fast: OmniPeerId, slow: OmniPeerId| {
+        sim.peer(fast)
+            .mgr
+            .set_speed_tier(Some(SpeedTier::Fast), cooldown);
+        sim.peer(slow)
+            .mgr
+            .set_speed_tier(Some(SpeedTier::Slow), cooldown);
+    };
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 1)];
+    set(&mut sim, HOST, CLIENT);
+    sim.frames(20);
+    assert!(sim.is_authority(HOST, c));
+    // The client just became the faster one, but the host took the chunk
+    // moments ago: it stays.
+    set(&mut sim, CLIENT, HOST);
+    sim.frames(20);
+    assert!(sim.is_authority(HOST, c), "moved during cooldown");
+    std::thread::sleep(cooldown);
+    sim.frames(20);
+    assert!(sim.is_authority(CLIENT, c), "did not move after cooldown");
+    // And the next flip has to wait again.
+    set(&mut sim, HOST, CLIENT);
+    sim.frames(20);
+    assert!(sim.is_authority(CLIENT, c), "moved during second cooldown");
+}
+
+/// The cooldown never delays a player getting the chunk they stand in.
+#[test]
+fn sim_ranked_cooldown_does_not_block_own_chunk() {
+    let cooldown = Duration::from_secs(60);
+    let mut sim = Sim::new(2);
+    let c = ChunkCoord(0, 0);
+    sim.peer(HOST)
+        .mgr
+        .set_speed_tier(Some(SpeedTier::Fast), cooldown);
+    sim.peer(CLIENT)
+        .mgr
+        .set_speed_tier(Some(SpeedTier::Slow), cooldown);
+    sim.peer(HOST).chunks_watched = vec![(c, 1)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 2)];
+    sim.frames(20);
+    assert!(sim.is_authority(HOST, c));
+    sim.peer(CLIENT).chunks_watched = vec![(c, 0)];
+    sim.frames(20);
+    assert!(sim.is_authority(CLIENT, c));
 }

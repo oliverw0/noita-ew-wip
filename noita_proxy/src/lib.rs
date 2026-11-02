@@ -28,7 +28,12 @@ mod app;
 mod audio_settings;
 mod game_map;
 mod game_settings;
+mod join_check;
+mod play_panel;
 mod player_settings;
+mod session_panel;
+#[cfg(test)]
+mod ui_renders;
 
 mod cli;
 

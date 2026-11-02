@@ -10,4 +10,19 @@ function ew_api.rpc_player_data()
     return ctx.rpc_player_data
 end
 
+-- Sync entities spawned from this xml file between players, like the
+-- built-in physics props (adds the `ew_synced` tag). Call it from a module you
+-- append to extra_modules.lua (see ew_api_example), before entities spawn.
+function ew_api.register_synced_entity(filename)
+    constants.phys_sync_allowed[filename] = true
+    util.add_tag_to(filename, "ew_synced")
+end
+
+-- Never sync entities spawned from this xml file, even when they would be
+-- otherwise, e.g. an enemy each player should simulate on their own (adds the
+-- `ew_no_enemy_sync` tag).
+function ew_api.register_unsynced_entity(filename)
+    util.add_tag_to(filename, "ew_no_enemy_sync")
+end
+
 return ew_api
