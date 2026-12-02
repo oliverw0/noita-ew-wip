@@ -96,6 +96,32 @@ impl ParticleWorldState {
         end_y: i32,
         mut pixel_runs: *mut pixel::NoitaPixelRun,
     ) -> usize {
+        unsafe { self.scan_area(start_x, start_y, end_x, end_y) };
+        let built_runner = self.runner.build();
+        let runs = built_runner.len();
+        for run in built_runner {
+            let noita_pixel_run = unsafe { pixel_runs.as_mut().unwrap() };
+            noita_pixel_run.length = (run.length - 1) as u16;
+            noita_pixel_run.material = run.data.material;
+            noita_pixel_run.flags = run.data.flags;
+            pixel_runs = unsafe { pixel_runs.offset(1) };
+        }
+        self.runner.clear();
+        runs
+    }
+
+    /// The whole 128x128 chunk at (x, y), as the proxy's world-frame message:
+    /// `[DEST_PROXY_BIN, KEY_WORLD_FRAME]`, then the EncodedArea bytes that
+    /// world_sync.lua used to build with ffi.string.
+    pub(crate) unsafe fn encode_chunk_message(&mut self, x: i32, y: i32) -> Vec<u8> {
+        unsafe { self.scan_area(x, y, x + 128, y + 128) };
+        let msg = chunk_message(x, y, self.runner.build());
+        self.runner.clear();
+        msg
+    }
+
+    /// Feeds the area's pixels to `self.runner`.
+    unsafe fn scan_area(&mut self, start_x: i32, start_y: i32, end_x: i32, end_y: i32) {
         // Allow compiler to generate better code.
         assert_eq!(start_x % 128, 0);
         assert_eq!(start_y % 128, 0);
@@ -130,24 +156,51 @@ impl ParticleWorldState {
                 self.runner.put_pixel(raw_pixel);
             }
         }
-
-        let built_runner = self.runner.build();
-        let runs = built_runner.len();
-        for run in built_runner {
-            let noita_pixel_run = unsafe { pixel_runs.as_mut().unwrap() };
-            noita_pixel_run.length = (run.length - 1) as u16;
-            noita_pixel_run.material = run.data.material;
-            noita_pixel_run.flags = run.data.flags;
-            pixel_runs = unsafe { pixel_runs.offset(1) };
-        }
-        self.runner.clear();
-        runs
     }
+}
+
+/// Layout read by the proxy's `NoitaWorldUpdate::load` after the two route
+/// bytes: packed header (x, y, width-1, height-1, run count), then 5-byte runs.
+fn chunk_message(x: i32, y: i32, runs: &[pixel::PixelRun<pixel::RawPixel>]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(2 + 12 + runs.len() * 5);
+    msg.extend_from_slice(&[3, 0]);
+    msg.extend_from_slice(&x.to_le_bytes());
+    msg.extend_from_slice(&y.to_le_bytes());
+    msg.extend_from_slice(&[127, 127]);
+    msg.extend_from_slice(&(runs.len() as u16).to_le_bytes());
+    for run in runs {
+        msg.extend_from_slice(&((run.length - 1) as u16).to_le_bytes());
+        msg.extend_from_slice(&run.data.material.to_le_bytes());
+        msg.push(run.data.flags);
+    }
+    msg
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_message_layout() {
+        let runs = [pixel::PixelRun {
+            length: 128 * 128,
+            data: pixel::RawPixel {
+                material: 5,
+                flags: 1,
+            },
+        }];
+        let msg = chunk_message(-128, 256, &runs);
+        assert_eq!(
+            msg,
+            [
+                3, 0, // DEST_PROXY_BIN, KEY_WORLD_FRAME
+                0x80, 0xff, 0xff, 0xff, // x = -128
+                0, 1, 0, 0, // y = 256
+                127, 127, 1, 0, // w-1, h-1, one run
+                0xff, 0x3f, 5, 0, 1, // length-1 = 16383, material 5, flags 1
+            ]
+        );
+    }
 
     /// The expressions `get_cell_raw` used before they were factored out.
     fn old_chunk_index(x: i32, y: i32) -> isize {

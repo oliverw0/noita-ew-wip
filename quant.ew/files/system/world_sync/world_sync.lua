@@ -6,7 +6,6 @@ local ffi = require("ffi")
 -- local rpc = net.new_rpc_namespace()
 
 --local rect_optimiser = rect.Optimiser_new()
-local encoded_area = world.EncodedArea()
 
 local world_sync = {}
 
@@ -32,7 +31,6 @@ local RUST_DECODE_MAX_FAILURES = 3
 local rust_decode_failures = 0
 local last_decoded_pixels = 0
 
-local KEY_WORLD_FRAME = 0
 local KEY_WORLD_END = 1
 
 local CHUNK_SIZE = 128
@@ -147,14 +145,8 @@ local function send_chunks(cx, cy)
     local chx, chy = cx * CHUNK_SIZE, cy * CHUNK_SIZE
     local crect = rect.Rectangle(chx, chy, chx + CHUNK_SIZE, chy + CHUNK_SIZE)
     if DoesWorldExistAt(crect.left, crect.top, crect.right, crect.bottom) then
-        local area = world.encode_area(crect.left, crect.top, crect.right, crect.bottom, encoded_area)
-        if area ~= nil then
-            --if ctx.proxy_opt.debug then
-            --     GameCreateSpriteForXFrames("mods/quant.ew/files/resource/debug/box_128x128.png", crect.left+64, crect.top + 64, true, 0, 0, 11, true)
-            --end
-            local str = ffi.string(area, world.encoded_size(area))
-            net.proxy_bin_send(KEY_WORLD_FRAME, str)
-        end
+        -- Encodes and sends natively: no Lua string copies on the game thread.
+        ewext.send_world_chunk(chx, chy)
     end
 end
 local int = 4 -- ctx.proxy_opt.world_sync_interval

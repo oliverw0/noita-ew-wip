@@ -16,7 +16,7 @@ use std::fs::{File, create_dir, remove_dir_all};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::{
     env,
@@ -96,6 +96,39 @@ pub(crate) struct NetInnerState {
     speed_meter: GameSpeedMeter,
     tier: TierTracker,
     last_health_shared: Instant,
+    /// Input to the chunk map renderer thread.
+    map: Sender<MapInput>,
+}
+
+enum MapInput {
+    Chunk(ChunkCoord, ChunkData),
+    Materials(FxHashMap<u16, u32>),
+}
+
+/// Draws chunks for the map on its own thread. Chunks wait until the material
+/// colours are known. The thread ends when the returned sender is dropped.
+fn spawn_map_renderer() -> (Sender<MapInput>, Receiver<(ChunkCoord, RgbaImage)>) {
+    let (input, inbox) = mpsc::channel::<MapInput>();
+    let (output, images) = mpsc::channel();
+    thread::spawn(move || {
+        let mut materials = FxHashMap::default();
+        let mut waiting = Vec::new();
+        for msg in inbox {
+            match msg {
+                MapInput::Materials(m) => materials = m,
+                MapInput::Chunk(c, data) => waiting.push((c, data)),
+            }
+            if materials.is_empty() {
+                continue;
+            }
+            for (c, data) in waiting.drain(..) {
+                if output.send((c, world::create_image(data, &materials))).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    (input, images)
 }
 
 impl NetInnerState {
@@ -336,7 +369,7 @@ impl NetManager {
         } else {
             let encoded = lz4_flex::compress_prepend_size(&bitcode::encode(msg));
             let len = encoded.len();
-            if let Err(err) = self.peer.send(peer, encoded.clone(), reliability) {
+            if let Err(err) = self.peer.send(peer, encoded, reliability) {
                 if cfg!(debug_assertions) {
                     warn!(
                         "Error while sending message of len {}: {} {:?}",
@@ -345,6 +378,23 @@ impl NetManager {
                 } else {
                     warn!("Error while sending message of len {}: {}", len, err)
                 }
+            }
+        }
+    }
+
+    /// `send` to several peers, encoding and compressing the message once.
+    fn send_to(&self, peers: &[OmniPeerId], msg: &NetMsg, reliability: Reliability) {
+        let mut encoded = None;
+        for &peer in peers {
+            if peer == self.peer.my_id() {
+                let _ = self.loopback_channel.0.send(msg.clone());
+                continue;
+            }
+            let data = encoded
+                .get_or_insert_with(|| lz4_flex::compress_prepend_size(&bitcode::encode(msg)))
+                .clone();
+            if let Err(err) = self.peer.send(peer, data, reliability) {
+                warn!("Error while sending message to {peer}: {err}")
             }
         }
     }
@@ -451,12 +501,19 @@ impl NetManager {
             None
         };
 
-        let (world, rx, recv, sendm, tx) = WorldManager::new(
+        let world = WorldManager::new(
             is_host,
             self.peer.my_id(),
             self.init_settings.save_state.clone(),
         );
+        let (map, map_images) = spawn_map_renderer();
+        if !self.no_chunkmap.load(Ordering::Relaxed) {
+            for (c, data) in world.get_chunks() {
+                let _ = map.send(MapInput::Chunk(c, data));
+            }
+        }
         let mut state = NetInnerState {
+            map,
             ms: None,
             world,
             explosion_data: Vec::new(),
@@ -505,9 +562,7 @@ impl NetManager {
                 kind = None
             }
             if self.end_run.load(Ordering::Relaxed) {
-                for id in self.peer.iter_peer_ids() {
-                    self.send(id, &NetMsg::EndRun, Reliability::Reliable);
-                }
+                self.broadcast(&NetMsg::EndRun, Reliability::Reliable);
                 state.try_ms_write(&ws_encode_proxy("end_run", self.peer.my_id().to_string()));
                 self.end_run(&mut state);
                 self.end_run.store(false, Ordering::Relaxed);
@@ -527,11 +582,6 @@ impl NetManager {
                         self.on_ms_connection(&mut state);
                     }
                 }
-            }
-            if let Some(ws) = &mut state.ms
-                && let Err(err) = ws.flush()
-            {
-                warn!("Websocket flush not ok: {err}");
             }
             // Scoped so the locks are released before handling network events, which may kick.
             {
@@ -571,30 +621,21 @@ impl NetManager {
                 to_kick.clear();
             }
             for net_event in self.peer.recv() {
-                self.clone().handle_network_event(
-                    &mut state,
-                    &player_image,
-                    net_event,
-                    &tx,
-                    &sendm,
-                );
+                self.clone()
+                    .handle_network_event(&mut state, &player_image, net_event);
             }
             for net_msg in self.loopback_channel.1.try_iter() {
-                self.clone().handle_net_msg(
-                    &mut state,
-                    &player_image,
-                    self.peer.my_id(),
-                    net_msg,
-                    &tx,
-                    &sendm,
-                );
+                self.clone()
+                    .handle_net_msg(&mut state, &player_image, self.peer.my_id(), net_msg);
             }
+            // Before Noita's messages: add_end decides whom to send deltas to.
+            state.world.set_backlogged(self.peer.backlogged_peers());
             // Handle all available messages from Noita.
             while let Some(ws) = &mut state.ms {
                 let msg = ws.try_read();
                 match msg {
                     Ok(Some(msg)) => {
-                        self.handle_mod_message_2(msg, &mut state, &sendm);
+                        self.handle_mod_message_2(msg, &mut state);
                     }
                     Ok(None) => break,
                     Err(err) => {
@@ -668,31 +709,36 @@ impl NetManager {
                         y,
                         audio.global_input_volume,
                     );
+                    // Unreliable: a voice frame that arrives late is useless, and
+                    // a resent one would hold up world data queued behind it.
                     if audio.loopback {
-                        self.send(self.peer.my_id(), &data, Reliability::Reliable)
+                        self.send(self.peer.my_id(), &data, Reliability::Unreliable)
                     }
-                    self.broadcast(&data, Reliability::Reliable);
+                    self.broadcast(&data, Reliability::Unreliable);
                 }
             }
-            let mut map = FxHashMap::default();
-            while let Ok((ch, img)) = rx.try_recv() {
-                map.insert(ch, img);
+            let images: Vec<_> = map_images.try_iter().collect();
+            if !images.is_empty() {
+                self.chunk_map.lock().unwrap().extend(images);
             }
-            if !self.no_chunkmap.load(Ordering::Relaxed) && !map.is_empty() {
-                let chunk_map = &mut self.chunk_map.lock().unwrap();
-                for (ch, img) in map {
-                    chunk_map.insert(ch, img);
-                }
-            }
-            if self.is_host() {
-                let mut map = FxHashMap::default();
-                while let Ok((ch, c)) = recv.try_recv() {
-                    map.insert(ch, c);
-                }
-                if !self.no_chunkmap_to_players.load(Ordering::Relaxed) && !map.is_empty() {
-                    let data = NetMsg::MapData(map);
+            let stored = state.world.take_stored_chunks();
+            if !stored.is_empty() {
+                if !self.no_chunkmap_to_players.load(Ordering::Relaxed) {
+                    let data = NetMsg::MapData(stored.iter().cloned().collect());
                     self.broadcast(&data, Reliability::Reliable)
                 }
+                if !self.no_chunkmap.load(Ordering::Relaxed) {
+                    for (c, data) in stored {
+                        let _ = state.map.send(MapInput::Chunk(c, data));
+                    }
+                }
+            }
+            // Flush last, so Noita gets this pass's world updates now rather
+            // than after the sleep below.
+            if let Some(ws) = &mut state.ms
+                && let Err(err) = ws.flush()
+            {
+                warn!("Websocket flush not ok: {err}");
             }
             // Don't do excessive busy-waiting;
             let min_update_time = Duration::from_millis(8);
@@ -709,8 +755,6 @@ impl NetManager {
         state: &mut NetInnerState,
         player_image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
         net_event: omni::OmniNetworkEvent,
-        tx: &Sender<(ChunkCoord, ChunkData)>,
-        sendm: &Sender<FxHashMap<u16, u32>>,
     ) {
         match net_event {
             omni::OmniNetworkEvent::PeerConnected(id) => {
@@ -803,20 +847,17 @@ impl NetManager {
                 else {
                     return;
                 };
-                self.handle_net_msg(state, player_image, src, net_msg, tx, sendm);
+                self.handle_net_msg(state, player_image, src, net_msg);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_net_msg(
         self: Arc<NetManager>,
         state: &mut NetInnerState,
         player_image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
         src: OmniPeerId,
         net_msg: NetMsg,
-        tx: &Sender<(ChunkCoord, ChunkData)>,
-        sendm: &Sender<FxHashMap<u16, u32>>,
     ) {
         match net_msg {
             NetMsg::AudioData(data, global, tx, ty, vol) => {
@@ -849,13 +890,15 @@ impl NetManager {
                 });
             }
             NetMsg::MapData(chunks) => {
-                for (ch, c) in chunks {
-                    let _ = tx.send((ch, c));
+                if !self.no_chunkmap.load(Ordering::Relaxed) {
+                    for (ch, c) in chunks {
+                        let _ = state.map.send(MapInput::Chunk(ch, c));
+                    }
                 }
             }
             NetMsg::MatData(colors) => {
                 info!("receiving mat data from {src}");
-                let _ = sendm.send(colors);
+                let _ = state.map.send(MapInput::Materials(colors));
             }
             NetMsg::RequestMods => {
                 if let Some(n) = &self.init_settings.paths.noita_save {
@@ -1035,11 +1078,7 @@ impl NetManager {
     fn do_message_request(&self, request: impl Into<MessageRequest<NetMsg>>) {
         let request: MessageRequest<NetMsg> = request.into();
         match request.dst {
-            Destination::Peers(peers) => {
-                for peer in peers {
-                    self.send(peer, &request.msg, request.reliability);
-                }
-            }
+            Destination::Peers(peers) => self.send_to(&peers, &request.msg, request.reliability),
             Destination::Peer(peer) => {
                 self.send(peer, &request.msg, request.reliability);
             }
@@ -1255,18 +1294,13 @@ impl NetManager {
         info!("Settings sent")
     }
 
-    fn handle_mod_message_2(
-        &self,
-        msg: NoitaOutbound,
-        state: &mut NetInnerState,
-        sendm: &Sender<FxHashMap<u16, u32>>,
-    ) {
+    fn handle_mod_message_2(&self, msg: NoitaOutbound, state: &mut NetInnerState) {
         match msg {
             NoitaOutbound::Raw(raw_msg) => {
                 match raw_msg[0] & 0b11 {
                     // Message to proxy
                     1 => {
-                        self.handle_message_to_proxy(&raw_msg[1..], state, sendm);
+                        self.handle_message_to_proxy(&raw_msg[1..], state);
                     }
                     // Broadcast
                     2 => {
@@ -1315,19 +1349,7 @@ impl NetManager {
                 let reliability = Reliability::from_reliability_bool(reliable);
                 match destination {
                     Destination::Peers(peers) => {
-                        if !peers.is_empty() {
-                            if peers.len() == 1 {
-                                self.send(peers[0], &NetMsg::RemoteMsg(message), reliability)
-                            } else {
-                                for peer in peers {
-                                    self.send(
-                                        peer,
-                                        &NetMsg::RemoteMsg(message.clone()),
-                                        reliability,
-                                    )
-                                }
-                            }
-                        }
+                        self.send_to(&peers, &NetMsg::RemoteMsg(message), reliability)
                     }
                     Destination::Peer(peer) => {
                         self.send(peer, &NetMsg::RemoteMsg(message), reliability)
@@ -1425,12 +1447,7 @@ impl NetManager {
         self.peer.is_host()
     }
 
-    pub(crate) fn handle_message_to_proxy(
-        &self,
-        msg: &[u8],
-        state: &mut NetInnerState,
-        sendm: &Sender<FxHashMap<u16, u32>>,
-    ) {
+    pub(crate) fn handle_message_to_proxy(&self, msg: &[u8], state: &mut NetInnerState) {
         let msg = String::from_utf8_lossy(msg);
         let mut msg = msg.split_ascii_whitespace();
         let key = msg.next();
@@ -1463,12 +1480,11 @@ impl NetManager {
                 if let (Some(x), Some(y)) = (x, y) {
                     self.player_pos.0.store(x, Ordering::Relaxed);
                     self.player_pos.1.store(y, Ordering::Relaxed);
-                    self.broadcast(&NetMsg::PlayerPosition(x, y, b, d), Reliability::Reliable);
-                    self.send(
-                        self.peer.my_id(),
-                        &NetMsg::PlayerPosition(x, y, b, d),
-                        Reliability::Reliable,
-                    );
+                    // Unreliable: the next one is 4 frames away, and a resent
+                    // stale one would hold up world data queued behind it.
+                    let pos = NetMsg::PlayerPosition(x, y, b, d);
+                    self.broadcast(&pos, Reliability::Unreliable);
+                    self.send(self.peer.my_id(), &pos, Reliability::Unreliable);
                 }
                 let x: Option<u8> = msg.next().and_then(|s| s.parse().ok());
                 self.push_to_talk.store(x == Some(1), Ordering::Relaxed);
@@ -1532,7 +1548,7 @@ impl NetManager {
                 if self.is_host() {
                     *self.colors.lock().unwrap() = colors.clone();
                     self.broadcast(&NetMsg::MatData(colors.clone()), Reliability::Reliable);
-                    let _ = sendm.send(colors);
+                    let _ = state.map.send(MapInput::Materials(colors));
                 }
                 let c = msg.count();
                 if c != 0 {

@@ -7,10 +7,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
-use std::sync::mpsc;
-use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
-use std::{cmp, env, mem, thread};
+use std::{cmp, env, mem};
 use tracing::{debug, info, warn};
 use wide::f32x8;
 use world_model::{
@@ -210,7 +208,6 @@ pub(crate) struct WorldManager {
     explosion_pointer: FxHashMap<ChunkCoord, Vec<usize>>,
     explosion_data: Vec<(usize, usize, ExTarget, u64)>,
     explosion_heap: Vec<ExplosionData>,
-    tx: Sender<(ChunkCoord, ChunkData)>,
     /// This peer's game-speed tier when ranking by game speed is on, None when
     /// it is off (the default: ring priority alone decides, as it always has).
     speed_tier: Option<SpeedTier>,
@@ -219,7 +216,21 @@ pub(crate) struct WorldManager {
     handover_cooldown: Duration,
     /// When we last became the authority of each chunk.
     authority_since: FxHashMap<ChunkCoord, Instant>,
+    /// Host: chunks stored since `take_stored_chunks` was last called.
+    stored_chunks: Vec<(ChunkCoord, ChunkData)>,
+    /// Peers whose reliable sends are backed up (see `set_backlogged`).
+    backlogged: FxHashSet<OmniPeerId>,
+    /// Chunks whose deltas were held back from a backlogged listener.
+    resync: FxHashMap<OmniPeerId, FxHashSet<ChunkCoord>>,
+    /// Chunks we were listening to when their writer left, and when. Our game
+    /// already has the writer's latest pixels, which are newer than the host's
+    /// stored copy, so for a few seconds a stored copy offered with authority
+    /// is ignored rather than rolling the terrain back.
+    orphaned: FxHashMap<ChunkCoord, Instant>,
 }
+
+/// How long after a writer leaves its listeners prefer their own copy of a chunk.
+const ORPHAN_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) enum ExTarget {
@@ -229,123 +240,87 @@ pub(crate) enum ExTarget {
 }
 
 impl WorldManager {
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn new(
-        is_host: bool,
-        my_peer_id: OmniPeerId,
-        save_state: SaveState,
-    ) -> (
-        Self,
-        Receiver<(ChunkCoord, RgbaImage)>,
-        Receiver<(ChunkCoord, ChunkData)>,
-        Sender<FxHashMap<u16, u32>>,
-        Sender<(ChunkCoord, ChunkData)>,
-    ) {
-        let (send, rx) = mpsc::channel::<(ChunkCoord, RgbaImage)>();
-        let (sendm, rxm) = mpsc::channel::<FxHashMap<u16, u32>>();
-        let (tx, recv) = mpsc::channel::<(ChunkCoord, ChunkData)>();
-        let (tsx, recv2) = mpsc::channel::<(ChunkCoord, ChunkData)>();
-        thread::spawn(move || {
-            let mut mats = Default::default();
-            let mut chunks = Vec::new();
-            loop {
-                while let Ok(mat) = rxm.try_recv() {
-                    mats = mat;
-                }
-                while let Ok((c, data)) = recv.try_recv() {
-                    if is_host {
-                        let _ = tsx.send((c, data.clone()));
-                    }
-                    chunks.push((c, data));
-                }
-                if !mats.is_empty() {
-                    for (c, data) in chunks.drain(..) {
-                        let _ = send.send((c, create_image(data, &mats)));
-                    }
-                }
-                thread::sleep(Duration::from_millis(16));
-            }
-        });
-        let chunk_storage: FxHashMap<ChunkCoord, ChunkData> = save_state.load().unwrap_or_default();
-        for (ch, c) in chunk_storage.iter() {
-            let _ = tx.send((*ch, c.clone()));
-        }
-        let (fx, _) = mpsc::channel::<(ChunkCoord, ChunkData)>();
-        if is_host {
-            (
-                WorldManager {
-                    nice_terraforming: true,
-                    is_host,
-                    my_pos: (i32::MIN / 2, i32::MIN / 2),
-                    cam_pos: (i32::MIN / 2, i32::MIN / 2),
-                    is_notplayer: false,
-                    my_peer_id,
-                    save_state,
-                    inbound_model: Default::default(),
-                    outbound_model: Default::default(),
-                    authority_map: Default::default(),
-                    chunk_storage,
-                    chunk_state: Default::default(),
-                    emitted_messages: Default::default(),
-                    current_update: 0,
-                    chunk_last_update: Default::default(),
-                    last_request_priority: Default::default(),
-                    world_num: 0,
-                    materials: Default::default(),
-                    is_storage_recent: Default::default(),
-                    explosion_pointer: Default::default(),
-                    explosion_data: Default::default(),
-                    explosion_heap: Default::default(),
-                    speed_tier: None,
-                    handover_cooldown: Duration::ZERO,
-                    authority_since: Default::default(),
-                    tx,
-                },
-                rx,
-                recv2,
-                sendm,
-                fx,
-            )
-        } else {
-            (
-                WorldManager {
-                    nice_terraforming: true,
-                    is_host,
-                    my_pos: (i32::MIN / 2, i32::MIN / 2),
-                    cam_pos: (i32::MIN / 2, i32::MIN / 2),
-                    is_notplayer: false,
-                    my_peer_id,
-                    save_state,
-                    inbound_model: Default::default(),
-                    outbound_model: Default::default(),
-                    authority_map: Default::default(),
-                    chunk_storage,
-                    chunk_state: Default::default(),
-                    emitted_messages: Default::default(),
-                    current_update: 0,
-                    chunk_last_update: Default::default(),
-                    last_request_priority: Default::default(),
-                    world_num: 0,
-                    materials: Default::default(),
-                    is_storage_recent: Default::default(),
-                    explosion_pointer: Default::default(),
-                    explosion_data: Default::default(),
-                    explosion_heap: Default::default(),
-                    speed_tier: None,
-                    handover_cooldown: Duration::ZERO,
-                    authority_since: Default::default(),
-                    tx: fx,
-                },
-                rx,
-                recv2,
-                sendm,
-                tx,
-            )
+    pub(crate) fn new(is_host: bool, my_peer_id: OmniPeerId, save_state: SaveState) -> Self {
+        WorldManager {
+            nice_terraforming: true,
+            is_host,
+            my_pos: (i32::MIN / 2, i32::MIN / 2),
+            cam_pos: (i32::MIN / 2, i32::MIN / 2),
+            is_notplayer: false,
+            my_peer_id,
+            chunk_storage: save_state.load().unwrap_or_default(),
+            save_state,
+            inbound_model: Default::default(),
+            outbound_model: Default::default(),
+            authority_map: Default::default(),
+            chunk_state: Default::default(),
+            emitted_messages: Default::default(),
+            current_update: 0,
+            chunk_last_update: Default::default(),
+            last_request_priority: Default::default(),
+            world_num: 0,
+            materials: Default::default(),
+            is_storage_recent: Default::default(),
+            explosion_pointer: Default::default(),
+            explosion_data: Default::default(),
+            explosion_heap: Default::default(),
+            speed_tier: None,
+            handover_cooldown: Duration::ZERO,
+            authority_since: Default::default(),
+            stored_chunks: Default::default(),
+            backlogged: Default::default(),
+            resync: Default::default(),
+            orphaned: Default::default(),
         }
     }
 
     pub(crate) fn get_chunks(&self) -> FxHashMap<ChunkCoord, ChunkData> {
         self.chunk_storage.clone()
+    }
+
+    /// Chunks the host stored since the last call, for the chunk map (and for
+    /// sending to players when that is on).
+    pub(crate) fn take_stored_chunks(&mut self) -> Vec<(ChunkCoord, ChunkData)> {
+        mem::take(&mut self.stored_chunks)
+    }
+
+    fn store_chunk(&mut self, chunk: ChunkCoord, chunk_data: ChunkData) {
+        self.stored_chunks.push((chunk, chunk_data.clone()));
+        self.chunk_storage.insert(chunk, chunk_data);
+    }
+
+    /// Peers whose reliable send queue is backed up, refreshed every net loop
+    /// pass. Chunk deltas to them are held back and replaced by one full chunk
+    /// per chunk once they recover, instead of queueing every intermediate delta.
+    pub(crate) fn set_backlogged(&mut self, backlogged: FxHashSet<OmniPeerId>) {
+        let recovered: Vec<OmniPeerId> = self
+            .resync
+            .keys()
+            .filter(|p| !backlogged.contains(p))
+            .copied()
+            .collect();
+        self.backlogged = backlogged;
+        for peer in recovered {
+            for chunk in self.resync.remove(&peer).unwrap_or_default() {
+                let Some(ChunkState::Authority {
+                    listeners,
+                    priority,
+                    ..
+                }) = self.chunk_state.get(&chunk)
+                else {
+                    continue;
+                };
+                if !listeners.contains(&peer) {
+                    continue;
+                }
+                let msg = WorldNetMessage::ListenInitialResponse {
+                    chunk,
+                    chunk_data: self.outbound_model.get_chunk_data(chunk),
+                    priority: *priority,
+                };
+                self.emit_msg(Destination::Peer(peer), msg);
+            }
+        }
     }
 
     pub(crate) fn add_update(&mut self, update: NoitaWorldUpdate) {
@@ -423,6 +398,10 @@ impl WorldManager {
                 continue;
             };
             for (peer, pri) in who_sending {
+                if self.backlogged.contains(peer) {
+                    self.resync.entry(*peer).or_default().insert(*chunk);
+                    continue;
+                }
                 chunk_packet
                     .entry(*peer)
                     .or_default()
@@ -611,6 +590,13 @@ impl WorldManager {
                 .get(&chunk)
                 .copied()
                 .unwrap_or_default();
+            let kill = should_kill(
+                self.my_pos,
+                self.cam_pos,
+                chunk.0,
+                chunk.1,
+                self.is_notplayer,
+            );
             match state {
                 ChunkState::RequestAuthority { priority, can_wait } => {
                     let priority = *priority;
@@ -628,24 +614,12 @@ impl WorldManager {
                 }
                 // This state doesn't have much to do.
                 ChunkState::WaitingForAuthority => {
-                    if should_kill(
-                        self.my_pos,
-                        self.cam_pos,
-                        chunk.0,
-                        chunk.1,
-                        self.is_notplayer,
-                    ) {
+                    if kill {
                         *state = ChunkState::UnloadPending;
                     }
                 }
                 ChunkState::Listening { authority, .. } => {
-                    if should_kill(
-                        self.my_pos,
-                        self.cam_pos,
-                        chunk.0,
-                        chunk.1,
-                        self.is_notplayer,
-                    ) {
+                    if kill {
                         debug!("Unloading [listening] chunk {chunk:?}");
                         emit_queue.push((
                             Destination::Peer(*authority),
@@ -655,13 +629,7 @@ impl WorldManager {
                     }
                 }
                 ChunkState::Authority { new_authority, .. } => {
-                    if should_kill(
-                        self.my_pos,
-                        self.cam_pos,
-                        chunk.0,
-                        chunk.1,
-                        self.is_notplayer,
-                    ) {
+                    if kill {
                         if let Some(new) = new_authority {
                             emit_queue.push((
                                 Destination::Peer(new.0),
@@ -687,13 +655,7 @@ impl WorldManager {
                     }
                 }
                 ChunkState::WantToGetAuth { authority, .. } => {
-                    if should_kill(
-                        self.my_pos,
-                        self.cam_pos,
-                        chunk.0,
-                        chunk.1,
-                        self.is_notplayer,
-                    ) {
+                    if kill {
                         debug!("Unloading [want to get auth] chunk {chunk:?}");
                         emit_queue.push((
                             Destination::Peer(*authority),
@@ -743,6 +705,8 @@ impl WorldManager {
         self.chunk_state.clear();
         self.is_storage_recent.clear();
         self.authority_since.clear();
+        self.resync.clear();
+        self.orphaned.clear();
     }
 
     pub(crate) fn get_emitted_msgs(&mut self) -> Vec<MessageRequest<WorldNetMessage>> {
@@ -936,7 +900,13 @@ impl WorldManager {
                     .insert(chunk, ChunkState::authority(priority));
                 self.authority_since.insert(chunk, Instant::now());
                 self.last_request_priority.remove(&chunk);
-                if let Some(chunk_data) = chunk_data {
+                // Our game already shows the last writer's pixels; the stored
+                // copy predates them, so publish ours instead (the else branch).
+                let orphaned = self
+                    .orphaned
+                    .remove(&chunk)
+                    .is_some_and(|t| t.elapsed() < ORPHAN_WINDOW);
+                if let Some(chunk_data) = chunk_data.filter(|_| !orphaned) {
                     self.inbound_model.apply_chunk_data(chunk, &chunk_data);
                     self.outbound_model.apply_chunk_data(chunk, &chunk_data);
                 } else {
@@ -965,8 +935,7 @@ impl WorldManager {
                     return;
                 }
                 if let Some(chunk_data) = chunk_data {
-                    let _ = self.tx.send((chunk, chunk_data.clone()));
-                    self.chunk_storage.insert(chunk, chunk_data);
+                    self.store_chunk(chunk, chunk_data);
                     if let Some(p) = priority {
                         self.cut_through_world_explosion_chunk(chunk);
                         self.emit_got_authority(chunk, source, p)
@@ -998,8 +967,7 @@ impl WorldManager {
                     // transfer that will now fail. Keep its data, and make
                     // listeners re-request instead of waiting on a peer that's gone.
                     if let Some(chunk_data) = chunk_data {
-                        let _ = self.tx.send((chunk, chunk_data.clone()));
-                        self.chunk_storage.insert(chunk, chunk_data);
+                        self.store_chunk(chunk, chunk_data);
                         self.emit_msg(
                             Destination::Broadcast,
                             WorldNetMessage::ListenAuthorityRelinquished { chunk },
@@ -1009,8 +977,7 @@ impl WorldManager {
                 }
                 self.authority_map.remove(&chunk);
                 if let Some(chunk_data) = chunk_data {
-                    let _ = self.tx.send((chunk, chunk_data.clone()));
-                    self.chunk_storage.insert(chunk, chunk_data);
+                    self.store_chunk(chunk, chunk_data);
                     self.emit_msg(
                         Destination::Broadcast,
                         WorldNetMessage::ListenAuthorityRelinquished { chunk },
@@ -1303,7 +1270,8 @@ impl WorldManager {
             match chunk {
                 ChunkState::RequestAuthority { .. } => {}
                 ChunkState::WaitingForAuthority => {}
-                ChunkState::Listening { authority, .. } => {
+                ChunkState::Listening { authority, .. }
+                | ChunkState::WantToGetAuth { authority, .. } => {
                     if authority == &source {
                         to_remove.push(*c)
                     }
@@ -1320,15 +1288,13 @@ impl WorldManager {
                 }
                 ChunkState::UnloadPending => {}
                 ChunkState::Transfer => {}
-                ChunkState::WantToGetAuth { authority, .. } => {
-                    if authority == &source {
-                        to_remove.push(*c)
-                    }
-                }
             }
         }
+        self.resync.remove(&source);
+        let now = Instant::now();
         for c in to_remove {
             self.chunk_state.remove(&c);
+            self.orphaned.insert(c, now);
         }
         if !self.is_host {
             return;
@@ -2483,7 +2449,7 @@ impl WorldManager {
         }
     }
 }
-fn create_image(chunk: ChunkData, materials: &FxHashMap<u16, u32>) -> RgbaImage {
+pub(crate) fn create_image(chunk: ChunkData, materials: &FxHashMap<u16, u32>) -> RgbaImage {
     let mut working_chunk = Chunk::default();
     chunk.apply_to_chunk(&mut working_chunk);
     let w = 128;
@@ -2644,7 +2610,7 @@ fn get_ray(r: u64) -> u64 {
 #[test]
 #[serial]
 fn test_explosion_img() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -2746,7 +2712,7 @@ fn test_explosion_img() {
 #[test]
 #[serial]
 fn test_explosion_img_big() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -2815,7 +2781,7 @@ fn test_explosion_img_big() {
 #[test]
 #[serial]
 fn test_explosion_img_big_br() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -2891,7 +2857,7 @@ fn test_explosion_img_big_br() {
 #[test]
 #[serial]
 fn test_explosion_img_big_empty() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -2950,7 +2916,7 @@ fn test_explosion_img_big_empty() {
 #[test]
 #[serial]
 fn test_explosion_large() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -2995,7 +2961,7 @@ fn test_explosion_large() {
 #[test]
 #[serial]
 fn test_cut_img() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -3038,7 +3004,7 @@ fn test_cut_img() {
 #[test]
 #[serial]
 fn test_line_img() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -3125,7 +3091,7 @@ fn test_line_img() {
 #[test]
 #[serial]
 fn test_circ_img() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -3168,7 +3134,7 @@ fn test_circ_img() {
 #[test]
 #[serial]
 fn test_explosion_img_big_many() {
-    let (mut world, _, _, _, _) = WorldManager::new(
+    let mut world = WorldManager::new(
         true,
         OmniPeerId(0),
         SaveState::new("/tmp/ew_tmp_save".parse().unwrap()),
@@ -3276,7 +3242,7 @@ fn test_explosion_perf() {
     let mut total = 0;
     let iters = 64;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials
@@ -3325,7 +3291,7 @@ fn test_explosion_perf_unloaded() {
     let iters = 4;
     let mut n = 0;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials
@@ -3390,7 +3356,7 @@ fn test_explosion_perf_large() {
     let mut total = 0;
     let iters = 16;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials
@@ -3438,7 +3404,7 @@ fn test_line_perf() {
     let mut total = 0;
     let iters = 64;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials
@@ -3474,7 +3440,7 @@ fn test_circle_perf() {
     let mut total = 0;
     let iters = 64;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials
@@ -3510,7 +3476,7 @@ fn test_cut_perf() {
     let mut total = 0;
     let iters = 64;
     for _ in 0..iters {
-        let (mut world, _, _, _, _) =
+        let mut world =
             WorldManager::new(true, OmniPeerId(0), SaveState::new("/tmp/ew_tmp_save"));
         world
             .materials

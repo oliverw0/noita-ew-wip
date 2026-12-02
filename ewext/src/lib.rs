@@ -369,6 +369,24 @@ fn netmanager_send(lua: LuaState) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Encodes the 128x128 chunk whose top-left corner is (x, y) and sends it to
+/// the proxy, without building any Lua strings on the game thread.
+fn send_world_chunk(lua: LuaState) -> eyre::Result<()> {
+    let x = lua.to_integer(1) as i32;
+    let y = lua.to_integer(2) as i32;
+    let msg = ExtState::with_global(|state| {
+        let pws = state
+            .particle_world_state
+            .as_mut()
+            .ok_or_eyre("Particle world state is not initialized")?;
+        // SAFETY: called from the Lua world-update hook on the game's main thread.
+        eyre::Ok(unsafe { pws.encode_chunk_message(x, y) })
+    })??;
+    let mut binding = try_lock_netmanager()?;
+    let netmanager = binding.as_mut().ok_or_eyre("Not connected to the proxy")?;
+    netmanager.send(&NoitaOutbound::Raw(msg))
+}
+
 fn netmanager_flush(_lua: LuaState) -> eyre::Result<()> {
     let mut binding = try_lock_netmanager()?;
     let netmanager = binding.as_mut().unwrap();
@@ -668,6 +686,7 @@ pub unsafe extern "C" fn luaopen_ewext(lua: *mut lua_State) -> c_int {
         add_lua_fn!(netmanager_recv);
         add_lua_fn!(netmanager_send);
         add_lua_fn!(netmanager_flush);
+        add_lua_fn!(send_world_chunk);
 
         add_lua_fn!(module_on_world_init);
         add_lua_fn!(module_on_world_update);

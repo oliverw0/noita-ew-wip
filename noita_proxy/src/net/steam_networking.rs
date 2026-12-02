@@ -13,8 +13,8 @@ use steamworks::{
     CallbackHandle, ClientManager, LobbyChatUpdate, LobbyId, LobbyType, SteamError, SteamId,
     networking_sockets::{ListenSocket, NetPollGroup},
     networking_types::{
-        ListenSocketEvent, NetConnectionRealTimeInfo, NetworkingConnectionState,
-        NetworkingIdentity, SendFlags,
+        ListenSocketEvent, NetConnectionRealTimeInfo, NetworkingConfigEntry,
+        NetworkingConfigValue, NetworkingConnectionState, NetworkingIdentity, SendFlags,
     },
 };
 use tangled::{PeerState, Reliability};
@@ -122,6 +122,17 @@ pub struct ConnectionStatusReport {
     pub per_peer_statuses: Vec<PerPeerStatusEntry>,
 }
 
+/// Steam's defaults cap a connection at a few hundred KB/s with a 512 KB
+/// send buffer, which a join or a burst of full chunks (authority hand-overs)
+/// can fill. Steam's congestion control still decides the actual rate; this
+/// only raises the ceiling.
+fn connection_config() -> [NetworkingConfigEntry; 2] {
+    [
+        NetworkingConfigEntry::new_int32(NetworkingConfigValue::SendRateMax, 4 * 1024 * 1024),
+        NetworkingConfigEntry::new_int32(NetworkingConfigValue::SendBufferSize, 4 * 1024 * 1024),
+    ]
+}
+
 /// How long a peer's backlog may stay non-empty before we give up on the peer.
 const SEND_BACKLOG_TIMEOUT: Duration = Duration::from_secs(30);
 const SEND_BACKLOG_REPORT_INTERVAL: Duration = Duration::from_secs(5);
@@ -219,7 +230,7 @@ impl Connections {
         let my_id = client.user().steam_id();
         let networking_sockets = client.networking_sockets();
         let listen_socket = networking_sockets
-            .create_listen_socket_p2p(0, None)
+            .create_listen_socket_p2p(0, connection_config())
             .expect("handle to be valid"); // Unclear in what cases this can fail.
         let poll_group = networking_sockets.create_poll_group().into();
         Connections {
@@ -374,7 +385,7 @@ impl Connections {
         } else {
             info!("Initiating connection to {:?}", peer);
             let connection = networking_sockets
-                .connect_p2p(peer_identity, 0, None)
+                .connect_p2p(peer_identity, 0, connection_config())
                 .expect("handle to be valid");
             connection.set_poll_group(&self.poll_group.lock().unwrap());
             self.peers
@@ -635,6 +646,11 @@ impl SteamPeer {
         reliability: Reliability,
     ) -> Result<(), SteamError> {
         self.connections.send_message(peer, reliability, msg)
+    }
+
+    /// Peers whose reliable messages are currently waiting for send-buffer room.
+    pub fn backlogged_peers(&self) -> Vec<SteamId> {
+        self.connections.backlogs.lock().unwrap().keys().copied().collect()
     }
 
     pub fn broadcast_message(&self, msg: &[u8], reliability: Reliability) {

@@ -99,6 +99,7 @@ struct SimPeer {
 struct Traffic {
     messages: usize,
     bytes: usize,
+    chunk_packets: usize,
 }
 
 struct Sim {
@@ -114,7 +115,7 @@ impl Sim {
         for i in 1..=n {
             let id = OmniPeerId(i);
             let dir = format!("/tmp/ew_sim_save_{i}");
-            let (mgr, _, _, _, _) = WorldManager::new(i == 1, id, SaveState::new(dir));
+            let mgr = WorldManager::new(i == 1, id, SaveState::new(dir));
             peers.push(SimPeer {
                 id,
                 mgr,
@@ -151,6 +152,9 @@ impl Sim {
             for (src, req) in outbox {
                 self.traffic.messages += 1;
                 self.traffic.bytes += encode(&req.msg).len();
+                if matches!(req.msg, WorldNetMessage::ChunkPacket { .. }) {
+                    self.traffic.chunk_packets += 1;
+                }
                 let targets: Vec<OmniPeerId> = match req.dst {
                     Destination::Host => vec![HOST],
                     Destination::Peer(p) => vec![p],
@@ -166,7 +170,10 @@ impl Sim {
                     if t == src {
                         continue;
                     }
-                    self.peer(t).mgr.handle_msg(src, req.msg.clone());
+                    // Messages to a peer that has left go nowhere.
+                    if let Some(p) = self.peers.iter_mut().find(|p| p.id == t) {
+                        p.mgr.handle_msg(src, req.msg.clone());
+                    }
                 }
             }
         }
@@ -416,6 +423,14 @@ impl Sim {
             self.peer(id).mgr.chunk_state.get(&c),
             Some(ChunkState::Authority { .. })
         )
+    }
+
+    /// The peer disconnects: everyone else is told, the way the net loop does.
+    fn remove_peer(&mut self, id: OmniPeerId) {
+        self.peers.retain(|p| p.id != id);
+        for p in self.peers.iter_mut() {
+            p.mgr.handle_peer_left(id);
+        }
     }
 
     fn frame_only(&mut self, ticking: &[OmniPeerId]) {
@@ -728,5 +743,62 @@ fn sim_ranked_handover_under_latency_keeps_listener_in_sync() {
                 "phase={phase} pixel {i}: new writer and listener disagree"
             );
         }
+    }
+}
+
+/// The writer of a chunk leaves. The listener takes the chunk over with what it
+/// already shows, not the host's stored copy, which predates the writer's digging.
+#[test]
+fn sim_writer_leaving_does_not_roll_back_terrain() {
+    let c = ChunkCoord(0, 0);
+    let far = ChunkCoord(50, 50);
+    let (writer, listener) = (CLIENT, OmniPeerId(3));
+    let mut sim = Sim::new(3);
+    sim.peer(HOST).pos = far;
+    sim.peer(HOST).chunks_watched = vec![(far, 0)];
+    sim.peer(writer).chunks_watched = vec![(c, 0)];
+    sim.peer(listener).chunks_watched = vec![(c, 2)];
+    sim.frames(10);
+    assert!(sim.is_authority(writer, c), "setup");
+    for i in 0..20 {
+        sim.peer(writer).game.set(c, i, 5, 3);
+    }
+    sim.frames(5);
+    assert_eq!(sim.peer(listener).game.get(c, 7, 5), 3, "setup: edit not seen");
+    sim.remove_peer(writer);
+    sim.frames(10);
+    assert!(sim.is_authority(listener, c), "listener did not take over");
+    for i in 0..20 {
+        assert_eq!(sim.peer(listener).game.get(c, i, 5), 3, "pixel {i} rolled back");
+    }
+    assert_eq!(
+        sim.peer(HOST).mgr.chunk_storage.get(&c).is_some(),
+        true,
+        "host has no copy of the chunk"
+    );
+}
+
+/// While a listener's send queue is backed up, the writer holds back its deltas
+/// and sends the chunk once, in full, when the queue clears.
+#[test]
+fn sim_backlogged_listener_gets_one_resync() {
+    let c = ChunkCoord(0, 0);
+    let mut sim = Sim::new(2);
+    sim.peer(HOST).chunks_watched = vec![(c, 0)];
+    sim.peer(CLIENT).chunks_watched = vec![(c, 2)];
+    sim.frames(10);
+    assert!(sim.is_authority(HOST, c), "setup");
+    sim.peer(HOST).mgr.set_backlogged([CLIENT].into_iter().collect());
+    let packets = sim.traffic.chunk_packets;
+    for i in 0..30 {
+        sim.peer(HOST).game.set(c, i, 3, 8);
+        sim.frame();
+    }
+    assert_eq!(sim.traffic.chunk_packets, packets, "deltas queued for a backed-up peer");
+    assert_eq!(sim.peer(CLIENT).game.get(c, 0, 3), 0, "setup: edit got through");
+    sim.peer(HOST).mgr.set_backlogged(Default::default());
+    sim.frames(3);
+    for i in 0..30 {
+        assert_eq!(sim.peer(CLIENT).game.get(c, i, 3), 8, "pixel {i} not resynced");
     }
 }

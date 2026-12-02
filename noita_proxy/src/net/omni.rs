@@ -194,6 +194,14 @@ impl PeerVariant {
         }
     }
 
+    /// Peers our reliable messages are currently queueing up for. Steam only.
+    pub(crate) fn backlogged_peers(&self) -> rustc_hash::FxHashSet<OmniPeerId> {
+        match self {
+            PeerVariant::Tangled(_) => Default::default(),
+            PeerVariant::Steam(p) => p.backlogged_peers().into_iter().map(Into::into).collect(),
+        }
+    }
+
     pub fn is_steam(&self) -> bool {
         matches!(self, PeerVariant::Steam(_))
     }

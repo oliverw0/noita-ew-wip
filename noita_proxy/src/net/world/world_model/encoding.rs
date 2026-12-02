@@ -159,3 +159,21 @@ impl NoitaWorldUpdate {
         buf
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes ewext's `chunk_message` test pins, minus the two route bytes.
+    #[test]
+    fn loads_what_ewext_sends() {
+        let bytes = [
+            0x80, 0xff, 0xff, 0xff, 0, 1, 0, 0, 127, 127, 1, 0, 0xff, 0x3f, 5, 0, 1,
+        ];
+        let up = NoitaWorldUpdate::load(&bytes);
+        assert_eq!((up.header.x, up.header.y), (-128, 256));
+        assert_eq!((up.header.w, up.header.h, up.header.run_count), (127, 127, 1));
+        assert_eq!(up.runs[0].length, 128 * 128);
+        assert_eq!(up.runs[0].data, RawPixel { material: 5, flags: 1 });
+    }
+}
