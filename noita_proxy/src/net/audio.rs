@@ -87,6 +87,8 @@ fn make_dsp() -> (Arc<AtomicUsize>, BigBlockAdapter) {
 struct PlayerInfo {
     //tracker: VelocityTracker,
     sink: Sink,
+    /// Opus decoders keep state between frames, so each speaker needs its own.
+    decoder: Decoder,
     //dsp: BigBlockAdapter,
     //pitch_control: Arc<AtomicUsize>,
 }
@@ -94,7 +96,6 @@ struct PlayerInfo {
 pub(crate) struct AudioManager {
     per_player: HashMap<OmniPeerId, PlayerInfo>,
     stream_handle: Option<OutputStream>,
-    decoder: Decoder,
     rx: Receiver<Vec<u8>>,
 }
 
@@ -126,7 +127,6 @@ impl AudioManager {
                 host.default_input_device()
             }
         };
-        let decoder = Decoder::new(SAMPLE_RATE as u32, CHANNELS).unwrap();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
             if let Some(device) = device {
@@ -208,7 +208,6 @@ impl AudioManager {
         let stream_handle: Option<OutputStream> = OutputStreamBuilder::open_default_stream().ok();
         let sink: HashMap<OmniPeerId, PlayerInfo> = Default::default();
         Self {
-            decoder,
             stream_handle,
             per_player: sink,
             rx,
@@ -236,6 +235,7 @@ impl AudioManager {
             //let (pitch_control, dsp) = make_dsp();
             e.insert(PlayerInfo {
                 sink: Sink::connect_new(stream_handle.mixer()),
+                decoder: Decoder::new(SAMPLE_RATE as u32, CHANNELS).unwrap(),
                 //tracker: VelocityTracker::default(),
                 //pitch_control,
                 //dsp,
@@ -268,7 +268,7 @@ impl AudioManager {
                 let mut dec: Vec<f32> = Vec::new();
                 for data in data {
                     let mut out = vec![0f32; FRAME_SIZE];
-                    if let Ok(len) = self.decoder.decode_float(&data, &mut out, false)
+                    if let Ok(len) = player_info.decoder.decode_float(&data, &mut out, false)
                         && len != 0
                     {
                         dec.extend(&out[..len])

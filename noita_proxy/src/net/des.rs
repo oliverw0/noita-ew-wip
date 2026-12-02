@@ -117,8 +117,9 @@ impl DesManager {
             DesToProxy::DeleteEntity(gid, ent) => {
                 if self.entity_storage.entities.contains_key(&gid) {
                     self.authority.remove(&gid);
-                    self.entity_storage.entities.remove(&gid);
+                    // Before removing the entity: the tree lookup needs its position.
                     self.remove_gid_from_tree(gid);
+                    self.entity_storage.entities.remove(&gid);
                 } else if let Some(ent) = ent {
                     self.pending_messages
                         .push((source, ProxyToDes::DeleteEntity(ent)));
@@ -209,5 +210,43 @@ impl Drop for DesManager {
         if self.is_host {
             self.save_state.save(&self.entity_storage);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::des::EntitySpawnInfo;
+
+    /// A deleted stored entity must leave the spatial index too, or a later
+    /// RequestAuthority hands out authority over an entity that is gone.
+    #[test]
+    fn deleted_entity_leaves_the_tree() {
+        let mut des = DesManager::new(true, SaveState::new("/tmp/ew_des_test_save"));
+        let gid = Gid(7);
+        let pos = (100, 100).into();
+        des.handle_noita_msg(
+            OmniPeerId(1),
+            DesToProxy::UpdatePosition(UpdateOrUpload::Upload(FullEntityData {
+                gid,
+                pos,
+                data: EntitySpawnInfo::default(),
+                wand: None,
+                hp: 1.0,
+                max_hp: None,
+                drops_gold: false,
+                is_charmed: false,
+                counter: 0,
+                phys: Vec::new(),
+                synced_var: Vec::new(),
+            })),
+        );
+        des.handle_noita_msg(OmniPeerId(1), DesToProxy::ReleaseAuthority(gid));
+        assert_eq!(des.rtree.size(), 1, "setup");
+        des.handle_noita_msg(OmniPeerId(1), DesToProxy::DeleteEntity(gid, None));
+        assert_eq!(des.rtree.size(), 0);
+        des.handle_noita_msg(OmniPeerId(2), DesToProxy::RequestAuthority { pos });
+        assert!(des.pending_messages().is_empty());
+        assert!(des.authority.is_empty());
     }
 }

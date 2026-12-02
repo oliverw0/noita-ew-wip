@@ -20,6 +20,20 @@ Line numbers in sections 1–4 are from before the fixes (`ui-redesign`, 2026-12
 
 None of this has been run in a real two-player game yet; everything above is covered only by the in-memory sim tests.
 
+### Second pass (fresh read, same day)
+| Finding | State |
+|---|---|
+| A player's **Noita crashes** but their proxy stays in the lobby: nothing freed the chunks they wrote, so everyone else stayed stuck listening to a writer that had stopped | **Fixed**: `NoitaDisconnected` now frees the chunks like a peer leaving (net.rs, both the receive side and the host's own game) |
+| My Steam limits were per-connection options. A rejected option would fail `connect_p2p`, which is an `expect`, so the net thread would panic | **Fixed**: set once as global defaults through `steamworks-sys`; a rejection only logs a warning |
+| Unreliable sends bypass the backlog, so a full Steam buffer would log a warning for every position and voice frame | **Fixed**: `LimitExceeded` on an unreliable send is a silent drop |
+| **One Opus decoder shared by every speaker** (audio.rs). With 3+ players, or when your own voice comes back through loopback, decoder state from one stream corrupts another | **Fixed**: one decoder per speaker |
+| DES `DeleteEntity` removed the entity before taking it out of the R-tree, so the tree entry stayed. A later `RequestAuthority` then handed out authority over a deleted entity | **Fixed**, with test `deleted_entity_leaves_the_tree` |
+| Saves were `fs::write` straight over the old file; a crash mid-write left a truncated save that loads as an empty world | **Fixed**: write a temp file, then rename |
+| Host saves world, entities and flags only when the proxy shuts down cleanly. A crash or kill loses the run's storage | Open: periodic save (e.g. every few minutes) |
+| Tangled host sends to clients one after another in a single task, awaiting each stream. One slow client delays everyone, and the DashMap shard lock is held across `.await` | Open: only matters in non-Steam (QUIC) mode |
+| `net.update()` in Lua drains every queued message in one frame. After a stall, the catch-up frame takes a long time | Open: cap messages per frame, if a frame-time measurement shows it |
+| Proxy indexes local mod messages without length checks (`raw_msg[0]`, `data[1..]`, `NoitaWorldUpdate::load` asserts); a malformed message panics the net thread | Open: low risk, since only the local mod sends these |
+
 ## 1. What runs where
 
 ```

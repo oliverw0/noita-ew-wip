@@ -28,6 +28,8 @@ bitcode = "0.6.3"
 lz4_flex = { version = "0.11.3", default-features = false, features = ["std"]}
 rand = "0.9.0"
 steamworks = "0.11.0"
+# Only for the global networking config setter steamworks does not wrap.
+steamworks-sys = "0.11.0"
 crossbeam = { version = "0.8.4", features = ["crossbeam-channel"] }
 arboard = { version = "3.5.0", features = ["wayland-data-control"]}
 socket2 = { version = "0.5.7", features = ["all"] }

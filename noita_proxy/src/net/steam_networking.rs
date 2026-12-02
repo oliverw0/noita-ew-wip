@@ -13,8 +13,8 @@ use steamworks::{
     CallbackHandle, ClientManager, LobbyChatUpdate, LobbyId, LobbyType, SteamError, SteamId,
     networking_sockets::{ListenSocket, NetPollGroup},
     networking_types::{
-        ListenSocketEvent, NetConnectionRealTimeInfo, NetworkingConfigEntry,
-        NetworkingConfigValue, NetworkingConnectionState, NetworkingIdentity, SendFlags,
+        ListenSocketEvent, NetConnectionRealTimeInfo, NetworkingConnectionState,
+        NetworkingIdentity, SendFlags,
     },
 };
 use tangled::{PeerState, Reliability};
@@ -126,11 +126,32 @@ pub struct ConnectionStatusReport {
 /// send buffer, which a join or a burst of full chunks (authority hand-overs)
 /// can fill. Steam's congestion control still decides the actual rate; this
 /// only raises the ceiling.
-fn connection_config() -> [NetworkingConfigEntry; 2] {
-    [
-        NetworkingConfigEntry::new_int32(NetworkingConfigValue::SendRateMax, 4 * 1024 * 1024),
-        NetworkingConfigEntry::new_int32(NetworkingConfigValue::SendBufferSize, 4 * 1024 * 1024),
-    ]
+///
+/// Set as global defaults rather than per-connection options: a rejected
+/// option would make `connect_p2p` fail, and that is an `expect` below.
+/// Here a rejected value only logs and leaves Steam's default.
+fn raise_send_limits() {
+    use steamworks_sys as sys;
+    let limit = 4 * 1024 * 1024;
+    for (name, value) in [
+        ("SendRateMax", sys::ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendRateMax),
+        ("SendBufferSize", sys::ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendBufferSize),
+    ] {
+        // SAFETY: plain setter on Steam's networking utils interface, which
+        // exists once the Steam client is initialised (it is by now).
+        let ok = unsafe {
+            sys::SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32(
+                sys::SteamAPI_SteamNetworkingUtils_SteamAPI_v004(),
+                value,
+                limit,
+            )
+        };
+        if ok {
+            info!("Steam {name} set to {limit}");
+        } else {
+            warn!("Steam rejected {name} = {limit}; keeping its default");
+        }
+    }
 }
 
 /// How long a peer's backlog may stay non-empty before we give up on the peer.
@@ -228,9 +249,10 @@ struct Connections {
 impl Connections {
     fn new(client: &steamworks::Client) -> Self {
         let my_id = client.user().steam_id();
+        raise_send_limits();
         let networking_sockets = client.networking_sockets();
         let listen_socket = networking_sockets
-            .create_listen_socket_p2p(0, connection_config())
+            .create_listen_socket_p2p(0, None)
             .expect("handle to be valid"); // Unclear in what cases this can fail.
         let poll_group = networking_sockets.create_poll_group().into();
         Connections {
@@ -385,7 +407,7 @@ impl Connections {
         } else {
             info!("Initiating connection to {:?}", peer);
             let connection = networking_sockets
-                .connect_p2p(peer_identity, 0, connection_config())
+                .connect_p2p(peer_identity, 0, None)
                 .expect("handle to be valid");
             connection.set_poll_group(&self.poll_group.lock().unwrap());
             self.peers
@@ -409,7 +431,12 @@ impl Connections {
         msg: &[u8],
     ) -> Result<(), SteamError> {
         if reliability == Reliability::Unreliable {
-            return self.send_now(peer, SendFlags::UNRELIABLE, msg);
+            // A full send buffer just drops it: that is what unreliable means,
+            // and positions and voice would otherwise warn many times a second.
+            return match self.send_now(peer, SendFlags::UNRELIABLE, msg) {
+                Err(SteamError::LimitExceeded) => Ok(()),
+                res => res,
+            };
         }
         let mut backlogs = self.backlogs.lock().unwrap();
         // Don't overtake anything already waiting.

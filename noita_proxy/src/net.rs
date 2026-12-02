@@ -663,6 +663,9 @@ impl NetManager {
                 self.broadcast(&NetMsg::NoitaDisconnected, Reliability::Reliable);
                 if self.is_host() {
                     state.des.noita_disconnected(self.peer.my_id());
+                    // Free the chunks our own game was writing, as peers do
+                    // for each other on NoitaDisconnected.
+                    state.world.handle_peer_left(self.peer.my_id());
                 }
                 state.had_a_disconnect = false;
             }
@@ -988,6 +991,9 @@ impl NetManager {
             }
             NetMsg::NoitaDisconnected => {
                 state.des.noita_disconnected(src);
+                // Its proxy is still in the lobby but its game stopped writing:
+                // free its chunks (host) and keep what we show of them (listeners).
+                state.world.handle_peer_left(src);
                 state.try_ms_write(&NoitaInbound::ProxyToDes(ProxyToDes::RemoveEntities(
                     src.into(),
                 )));
